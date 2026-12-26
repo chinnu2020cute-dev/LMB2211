@@ -2856,6 +2856,7 @@ fn create() -> windows::core::Result<Host> {
                 tracing::warn!("device-removed data asked (LARP_D3D12_DRED) but this D3D12 gave no settings for it");
             }
         }
+        crate::upscaler::int8::preload();
         crate::slfg::init();
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.

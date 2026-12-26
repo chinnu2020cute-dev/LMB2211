@@ -673,6 +673,7 @@ pub(crate) fn ngx_refusal_report(code: i32, data_path: &Path, paths: &[PathBuf])
 
 pub(crate) fn prepare_ngx() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
+    super::int8::preload();
     let host = crate::host::host().ok_or("no host D3D12 device")?;
     let (module, core) = load_core()?;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;

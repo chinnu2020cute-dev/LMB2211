@@ -6,6 +6,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use super::mask_combine;
 pub use super::hosted_shim::{create_context, destroy_context, dispatch, query};
+pub use super::int8;
 pub(crate) use super::ngx::*;
 use crate::object::This;
 

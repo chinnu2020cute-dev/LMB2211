@@ -1,6 +1,7 @@
 pub(crate) mod camera;
 pub mod control;
 pub mod hosted_shim;
+pub mod int8;
 pub(crate) mod mask_combine;
 pub(crate) mod ngx;
 pub(crate) mod streamline;
