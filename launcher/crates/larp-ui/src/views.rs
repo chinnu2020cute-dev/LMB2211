@@ -308,8 +308,9 @@ impl<'a> Painter<'a> {
     }
 
     pub fn measure(&mut self, s: &str, token: TypeToken, tabular: bool) -> f32 {
+        let s = crate::i18n::tr(s);
         let px = self.text_px(token);
-        self.text.measure(s, weight(token), px, tabular) / self.s
+        self.text.measure(s.as_ref(), weight(token), px, tabular) / self.s
     }
 
     pub fn text(
@@ -321,6 +322,8 @@ impl<'a> Painter<'a> {
         color: Rgba,
         tabular: bool,
     ) -> f32 {
+        let s = crate::i18n::tr(s);
+        let s = s.as_ref();
         let px = self.text_px(token);
         let clip = self.clip();
         let (ox, oy) = (self.tx(x).round(), self.ty(baseline).round());
@@ -367,6 +370,50 @@ impl<'a> Painter<'a> {
         self.text(s, cx - w * 0.5, baseline, token, color, false);
     }
 
+    /// Draws `s` without passing it through the translation table (brand marks and logos).
+    pub fn text_raw(
+        &mut self,
+        s: &str,
+        x: f32,
+        baseline: f32,
+        token: TypeToken,
+        color: Rgba,
+        tabular: bool,
+    ) -> f32 {
+        let px = self.text_px(token);
+        let clip = self.clip();
+        let (ox, oy) = (self.tx(x).round(), self.ty(baseline).round());
+        let packet = &mut *self.packet;
+        let mut error = None;
+        let width = self
+            .text
+            .layout(s, weight(token), px, tabular, ox, oy, |g| {
+                let w = (g.uv[2] - g.uv[0]) as f32;
+                let h = (g.uv[3] - g.uv[1]) as f32;
+                let mut quad = q(
+                    Kind::Glyph,
+                    [g.x as f32, g.y as f32, g.x as f32 + w, g.y as f32 + h],
+                    color,
+                );
+                quad.uv = g.uv;
+                quad.clip = clip;
+                if let Err(e) = packet.push_quad(quad) {
+                    error.get_or_insert(e);
+                }
+            });
+        if let Some(e) = error {
+            self.fail(e);
+        }
+        width / self.s
+    }
+
+    /// Centered [`Self::text_raw`], with the width measured untranslated.
+    pub fn text_center_raw(&mut self, s: &str, cx: f32, baseline: f32, token: TypeToken, color: Rgba) {
+        let px = self.text_px(token);
+        let w = self.text.measure(s, weight(token), px, false) / self.s;
+        self.text_raw(s, cx - w * 0.5, baseline, token, color, false);
+    }
+
     fn wrap_lines(
         &mut self,
         s: &str,
@@ -374,6 +421,53 @@ impl<'a> Painter<'a> {
         token: TypeToken,
         mut line: impl FnMut(&mut Self, &str, usize),
     ) -> usize {
+        let translated = crate::i18n::tr(s);
+        let s = translated.as_ref();
+        if s.chars().any(crate::i18n::is_wide) {
+            let mut start = 0usize;
+            let mut n = 0usize;
+            for (idx, ch) in s.char_indices() {
+                if idx == start {
+                    continue;
+                }
+                let end = idx + ch.len_utf8();
+                if self.measure(&s[start..end], token, false) <= max_w {
+                    continue;
+                }
+                let mut cut = idx;
+                if ch.is_ascii_alphanumeric() {
+                    let mut back = idx;
+                    while back > start {
+                        let Some(prev) = s[..back].chars().next_back() else { break };
+                        if prev.is_ascii_alphanumeric() || matches!(prev, '_' | '-' | '.' | '/') {
+                            back -= prev.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    if back > start {
+                        cut = back;
+                    }
+                }
+                let mut trimmed = cut;
+                while trimmed > start && s[start..trimmed].ends_with(' ') {
+                    trimmed -= 1;
+                }
+                if trimmed > start {
+                    line(self, &s[start..trimmed], n);
+                    n += 1;
+                }
+                start = cut;
+                while start < s.len() && s[start..].starts_with(' ') {
+                    start += 1;
+                }
+            }
+            if start < s.len() {
+                line(self, &s[start..], n);
+                n += 1;
+            }
+            return n;
+        }
         let mut start = 0usize;
         let mut end = 0usize;
         let mut n = 0usize;
