@@ -1028,7 +1028,24 @@ fn view_young_at(note: Option<ViewNote>, finished: u64) -> bool {
 /// shows, until every submission started before the view was made has
 /// finished ([`Hosted::views_old`]).
 pub(crate) fn view_age() -> bool {
+    #[cfg(test)]
+    if VIEW_AGE_OFF_HERE.with(std::cell::Cell::get) {
+        return false;
+    }
     view_age_mode() == VIEW_AGE_HELD
+}
+
+// Tests of the registry's own bookkeeping run with view age off on their
+// thread: under Wine the mode is held, and whether a slot waits then turns
+// on the process-wide submission counters other tests leave running.
+#[cfg(test)]
+thread_local! {
+    static VIEW_AGE_OFF_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn view_age_off_here() {
+    VIEW_AGE_OFF_HERE.with(|c| c.set(true));
 }
 
 /// [`view_age_mode`]: nothing is noted or held (native Windows, whose
@@ -1062,6 +1079,10 @@ fn view_age_mode_of(var: Option<&std::ffi::OsStr>, wine: bool) -> u8 {
 
 /// Whether view ages are noted at all ([`view_age_mode`]).
 pub(crate) fn view_age_watched() -> bool {
+    #[cfg(test)]
+    if VIEW_AGE_OFF_HERE.with(std::cell::Cell::get) {
+        return false;
+    }
     view_age_mode() != VIEW_AGE_UNWATCHED
 }
 
@@ -3798,6 +3819,7 @@ mod registry_tests {
 
     #[test]
     fn sent_advances_only_through_a_matching_texture_and_releases_each_predecessor() {
+        view_age_off_here();
         let mut registry = Registry::default();
         let handle = crate::mips::HANDLE | (1 << 24) | 17;
         // One linear RGBA8 level, no host resource or device required.
@@ -3836,6 +3858,7 @@ mod registry_tests {
 
     #[test]
     fn waiting_initial_handle_holds_old_slot_and_cleans_up_on_release_before_fence() {
+        view_age_off_here();
         let h_old = crate::mips::HANDLE | (1 << 24) | 0x7101;
         let h_bg = crate::mips::HANDLE | (1 << 24) | 0x7102;
         let h_rel = crate::mips::HANDLE | (1 << 24) | 0x7103;
@@ -3910,6 +3933,7 @@ mod registry_tests {
 
     #[test]
     fn split_bg_untile_and_direct_write_never_marks_sent_before_shows_or_direct_completion() {
+        view_age_off_here();
         let h_cur = crate::mips::HANDLE | (1 << 24) | 0x7201;
         let h_next = crate::mips::HANDLE | (1 << 24) | 0x7202;
         let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
@@ -3973,6 +3997,7 @@ mod registry_tests {
 
     #[test]
     fn direct_write_guard_blocks_bg_submit_while_pending_or_in_flight_and_unlocks_once_finished() {
+        view_age_off_here();
         let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
         let tex = Arc::new(Hosted::described(Default::default(), key, MIP_HANDLE));
 
@@ -4001,6 +4026,7 @@ mod registry_tests {
 
     #[test]
     fn kept_texture_behind_deferred_copy_waits_for_fresh_handle_and_blocks_copied_slot_until_sent() {
+        view_age_off_here();
         let h_other = crate::mips::HANDLE | (1 << 24) | 0x7301;
         let h_fresh = crate::mips::HANDLE | (1 << 24) | 0x7302;
         let key_other = [3, 0, 0, 0, 32, 0, 32, 0x10001, 28, 1, 0, 1, 0, 0];
@@ -4066,6 +4092,7 @@ mod registry_tests {
 
     #[test]
     fn showed_same_with_matching_key_returns_unchanged_without_rotating_or_remaking() {
+        view_age_off_here();
         let address = crate::mips::HANDLE | (1 << 24) | 0x4b4;
         let slots = [0u64; 8];
         let slot = slots.as_ptr() as u64;
@@ -4141,6 +4168,7 @@ mod registry_tests {
 
     #[test]
     fn rebind_updates_the_resource_and_view_without_losing_other_slots() {
+        view_age_off_here();
         let mut registry = Registry::default();
         let make = || Arc::new(Hosted::described(Default::default(), [0; 14], MIP_HANDLE));
         let (first, second) = (make(), make());
