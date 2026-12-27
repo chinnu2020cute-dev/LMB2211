@@ -5359,18 +5359,42 @@ mod pack_alias_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    // packed_in rejects these aliases before doing any lookup in PC bindless mode.
+    // Both the mode and the cut are cached for the process. Isolate each legacy
+    // case so its hit and miss assertions reach the lookup regardless of the host.
+    macro_rules! legacy_pack_test {
+        ($name:ident, $body:block) => {
+            #[test]
+            fn $name() {
+                const TEST: &str = concat!(module_path!(), "::", stringify!($name));
+                crate::perf_flags::assert_in_flag_child(TEST, &[(crate::perf_flags::PC_BINDLESS_MODE, "0")], || $body);
+            }
+        };
+    }
+
     #[test]
-    fn a_packfile_serves_the_translation_its_alias_names() {
+    fn pc_bindless_refuses_a_matching_legacy_alias() {
+        const TEST: &str = concat!(module_path!(), "::pc_bindless_refuses_a_matching_legacy_alias");
+        crate::perf_flags::assert_in_flag_child(TEST, &[(crate::perf_flags::PC_BINDLESS_MODE, "1")], || {
+            let (dir, cache) = fresh("bindless", Layout::Packfile);
+            let key = translation_key(51);
+            store(&cache, &key, seal(&key, &translated(b"translated bytes")));
+            assert!(write_alias(&cache, &BUILD, Variant::Base, false, CONTAINER, &key, FACTS));
+            assert!(refusal(packed_base(&cache)).contains("refused in PC bindless mode"));
+            drop(cache);
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
+    legacy_pack_test!(a_packfile_serves_the_translation_its_alias_names, {
         a_pack_serves_the_translation_its_alias_names(Layout::Packfile);
-    }
+    });
 
-    #[test]
-    fn a_per_file_cache_serves_the_translation_its_alias_names() {
+    legacy_pack_test!(a_per_file_cache_serves_the_translation_its_alias_names, {
         a_pack_serves_the_translation_its_alias_names(Layout::PerFile);
-    }
+    });
 
-    #[test]
-    fn an_alias_serves_only_its_own_build_variant_wave_and_container() {
+    legacy_pack_test!(an_alias_serves_only_its_own_build_variant_wave_and_container, {
         let (dir, cache) = fresh("own", Layout::Packfile);
         let key = translation_key(52);
         store(&cache, &key, seal(&key, &translated(b"translated bytes")));
@@ -5389,10 +5413,9 @@ mod pack_alias_tests {
         }
         drop(cache);
         let _ = std::fs::remove_dir_all(dir);
-    }
+    });
 
-    #[test]
-    fn an_alias_made_before_a_scoped_source_or_rule_file_changed_is_not_served() {
+    legacy_pack_test!(an_alias_made_before_a_scoped_source_or_rule_file_changed_is_not_served, {
         use larp_shader_abi::file_rules::{FileRules, OVERRIDES_NEXT_TO_EXE};
         use pack_alias::{Sources, profile_of};
 
@@ -5425,10 +5448,9 @@ mod pack_alias_tests {
         assert!(served(&made_with).is_ok());
         drop(cache);
         let _ = std::fs::remove_dir_all(dir);
-    }
+    });
 
-    #[test]
-    fn each_variant_is_served_by_an_alias_of_its_own() {
+    legacy_pack_test!(each_variant_is_served_by_an_alias_of_its_own, {
         let (dir, cache) = fresh("variants", Layout::Packfile);
         let variants = [
             Variant::Base,
@@ -5449,10 +5471,9 @@ mod pack_alias_tests {
         }
         drop(cache);
         let _ = std::fs::remove_dir_all(dir);
-    }
+    });
 
-    #[test]
-    fn a_translation_the_cache_no_longer_holds_is_refused() {
+    legacy_pack_test!(a_translation_the_cache_no_longer_holds_is_refused, {
         let (dir, cache) = fresh("gone", Layout::Packfile);
         let key = translation_key(53);
         store(&cache, &key, seal(&key, &translated(b"translated bytes")));
@@ -5462,10 +5483,9 @@ mod pack_alias_tests {
         assert!(refusal(packed_base(&cache)).contains("which the cache does not hold"));
         drop(cache);
         let _ = std::fs::remove_dir_all(dir);
-    }
+    });
 
-    #[test]
-    fn a_translation_that_does_not_read_back_is_refused() {
+    legacy_pack_test!(a_translation_that_does_not_read_back_is_refused, {
         let (dir, cache) = fresh("damaged", Layout::Packfile);
         let key = translation_key(54);
         let mut record = seal(&key, &translated(b"translated bytes"));
@@ -5475,10 +5495,9 @@ mod pack_alias_tests {
         assert!(refusal(packed_base(&cache)).contains("does not read back"));
         drop(cache);
         let _ = std::fs::remove_dir_all(dir);
-    }
+    });
 
-    #[test]
-    fn a_translation_whose_bytes_declare_other_samplers_is_refused() {
+    legacy_pack_test!(a_translation_whose_bytes_declare_other_samplers_is_refused, {
         let (dir, cache) = fresh("samplers", Layout::Packfile);
         let key = translation_key(59);
         let undeclared = HostShader { dxil: container(b"translated bytes", 0), ..title_numbered(HwStage::Ps) };
@@ -5491,10 +5510,9 @@ mod pack_alias_tests {
         assert!(refusal(packed_base(&cache)).contains("does not read back"));
         drop(cache);
         let _ = std::fs::remove_dir_all(dir);
-    }
+    });
 
-    #[test]
-    fn a_translation_numbered_for_another_root_layout_is_refused() {
+    legacy_pack_test!(a_translation_numbered_for_another_root_layout_is_refused, {
         let (dir, cache) = fresh("layout", Layout::Packfile);
         let key = translation_key(55);
         store(&cache, &key, seal(&key, &translated(b"translated bytes")));
@@ -5504,10 +5522,9 @@ mod pack_alias_tests {
         assert!(refusal(other_layout).contains("does not read back for this root layout"));
         drop(cache);
         let _ = std::fs::remove_dir_all(dir);
-    }
+    });
 
-    #[test]
-    fn an_alias_that_does_not_read_back_is_refused() {
+    legacy_pack_test!(an_alias_that_does_not_read_back_is_refused, {
         let (dir, cache) = fresh("alias", Layout::Packfile);
         let key = translation_key(56);
         store(&cache, &key, seal(&key, &translated(b"translated bytes")));
@@ -5529,7 +5546,7 @@ mod pack_alias_tests {
         assert!(packed_base(&cache).is_ok());
         drop(cache);
         let _ = std::fs::remove_dir_all(dir);
-    }
+    });
 
     #[test]
     fn a_helper_record_serves_only_its_own_build_helper_and_inputs() {
@@ -5571,8 +5588,7 @@ mod pack_alias_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn a_rewritten_alias_names_the_newer_translation() {
+    legacy_pack_test!(a_rewritten_alias_names_the_newer_translation, {
         let (dir, cache) = fresh("rewritten", Layout::Packfile);
         let (older, newer) = (translation_key(57), translation_key(58));
         store(&cache, &older, seal(&older, &translated(b"older bytes")));
@@ -5585,7 +5601,7 @@ mod pack_alias_tests {
         assert_eq!(facts, Some(NativeFacts::default()));
         drop(cache);
         let _ = std::fs::remove_dir_all(dir);
-    }
+    });
 }
 
 #[cfg(test)]
