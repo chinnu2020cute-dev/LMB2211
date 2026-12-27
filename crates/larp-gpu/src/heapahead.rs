@@ -38,6 +38,7 @@ struct State<T> {
     covered_promised: bool,
     asked_pass: u64,
     running_pass: u64,
+    recording: Vec<u64>,
     ready: Vec<ReadyPass<T>>,
 }
 
@@ -52,6 +53,7 @@ impl<T> State<T> {
             covered_promised: false,
             asked_pass: 0,
             running_pass: 0,
+            recording: Vec::new(),
             ready: Vec::new(),
         }
     }
@@ -263,7 +265,9 @@ impl<T> Engine<T> {
         wanted.dedup();
         let mut st = self.lock();
         let needs_wait = |st: &State<T>| {
-            wanted.iter().any(|&pid| st.running_pass == pid || st.asked_pass == pid)
+            wanted.iter().any(|&pid| {
+                st.running_pass == pid || st.asked_pass == pid || st.recording.contains(&pid)
+            })
         };
         if needs_wait(&st) {
             let began = Instant::now();
@@ -293,6 +297,78 @@ impl<T> Engine<T> {
             STATS[SENT].fetch_add(out.len() as u64, Relaxed);
         }
         out
+    }
+
+    fn made_in_order(
+        &self,
+        frame: u64,
+        make_pass: impl FnOnce() -> Option<T>,
+        recycle: impl FnOnce(Vec<T>),
+    ) -> Option<u64> {
+        let (pass_id, unsent) = {
+            let mut st = self.lock();
+            if st.frame == frame && st.order_pass != 0 {
+                let pass_id = st.order_pass;
+                STATS[SERVED].fetch_add(1, Relaxed);
+                return Some(pass_id);
+            }
+            let pass_id = st.alloc_pass();
+            st.frame = frame;
+            st.order_pass = pass_id;
+            st.recording.push(pass_id);
+            let unsent = st.drain_for_kick();
+            (pass_id, unsent)
+        };
+        struct RecordingGuard<'a, T> {
+            engine: &'a Engine<T>,
+            pass_id: u64,
+            active: bool,
+        }
+        impl<T> Drop for RecordingGuard<'_, T> {
+            fn drop(&mut self) {
+                if self.active {
+                    {
+                        let mut st = self.engine.lock();
+                        st.recording.retain(|&p| p != self.pass_id);
+                        if st.order_pass == self.pass_id {
+                            st.order_pass = 0;
+                        }
+                    }
+                    self.engine.made.notify_all();
+                }
+            }
+        }
+        let mut guard = RecordingGuard {
+            engine: self,
+            pass_id,
+            active: true,
+        };
+        if !unsent.is_empty() {
+            STATS[DROPPED].fetch_add(unsent.len() as u64, Relaxed);
+            recycle(unsent);
+        }
+        let began = Instant::now();
+        let made = make_pass();
+        STATS[PASSES].fetch_add(1, Relaxed);
+        STATS[PASS_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        STATS[INSIDE].fetch_add(1, Relaxed);
+        let ok = made.is_some();
+        {
+            let mut st = self.lock();
+            st.recording.retain(|&p| p != pass_id);
+            if let Some(list) = made {
+                st.ready.push(ReadyPass {
+                    pass_id,
+                    list,
+                    promised: true,
+                });
+            } else if st.order_pass == pass_id {
+                st.order_pass = 0;
+            }
+            guard.active = false;
+        }
+        self.made.notify_all();
+        ok.then_some(pass_id)
     }
 }
 
@@ -385,49 +461,21 @@ pub(crate) fn made_in_order(
     if !order() {
         return None;
     }
-    let (pass_id, unsent) = {
-        let mut st = ENGINE.lock();
-        if st.frame == frame && st.order_pass != 0 {
-            let pass_id = st.order_pass;
-            STATS[SERVED].fetch_add(1, Relaxed);
-            return Some(pass_id);
-        }
-        let pass_id = st.alloc_pass();
-        st.frame = frame;
-        st.order_pass = pass_id;
-        st.running_pass = pass_id;
-        let unsent = st.drain_for_kick();
-        (pass_id, unsent)
-    };
-    if !unsent.is_empty() {
-        STATS[DROPPED].fetch_add(unsent.len() as u64, Relaxed);
-        crate::list::recycle(unsent, &[]);
-    }
-    let began = Instant::now();
-    let made = crate::list::spare_list().map(|list| {
-        list.reset();
-        if let Some(buffer) = host.strides_buffer() {
-            list.keep(buffer);
-        }
-        crate::draw::State::heap_buffers_pass(&list, heap, host, frame);
-        list.close();
-        Detached::own(list)
-    });
-    STATS[PASSES].fetch_add(1, Relaxed);
-    STATS[PASS_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-    STATS[INSIDE].fetch_add(1, Relaxed);
-    let ok = made.is_some();
-    {
-        let mut st = ENGINE.lock();
-        st.running_pass = 0;
-        if let Some(list) = made {
-            st.ready.push(ReadyPass { pass_id, list, promised: true });
-        } else if st.order_pass == pass_id {
-            st.order_pass = 0;
-        }
-    }
-    ENGINE.made.notify_all();
-    ok.then_some(pass_id)
+    ENGINE.made_in_order(
+        frame,
+        || {
+            crate::list::spare_list().map(|list| {
+                list.reset();
+                if let Some(buffer) = host.strides_buffer() {
+                    list.keep(buffer);
+                }
+                crate::draw::State::heap_buffers_pass(&list, heap, host, frame);
+                list.close();
+                Detached::own(list)
+            })
+        },
+        |unsent| crate::list::recycle(unsent, &[]),
+    )
 }
 
 fn started() -> bool {
@@ -710,5 +758,237 @@ mod tests {
         switcher.join().unwrap();
 
         assert_eq!(engine.before_passes(&[pass_b]), vec!["promised_B"]);
+    }
+
+    #[test]
+    fn overlapping_order_refreshes_keep_waiting_for_first_when_second_starts_and_finishes_first() {
+        let engine = Arc::new(Engine::<&'static str>::new());
+
+        let (r1_entered_tx, r1_entered_rx) = mpsc::channel();
+        let (r1_finish_tx, r1_finish_rx) = mpsc::channel();
+        let r1_engine = Arc::clone(&engine);
+        let r1 = std::thread::spawn(move || {
+            r1_engine.made_in_order(
+                1,
+                || {
+                    r1_entered_tx.send(()).unwrap();
+                    r1_finish_rx.recv().unwrap();
+                    Some("frame_1")
+                },
+                |_| {},
+            )
+        });
+        r1_entered_rx.recv().unwrap();
+        let pass_1 = engine
+            .made_in_order(1, || panic!("same frame must reuse pass_1"), |_| {})
+            .expect("frame 1 recorder must receive pass_1");
+
+        let (r2_entered_tx, r2_entered_rx) = mpsc::channel();
+        let (r2_finish_tx, r2_finish_rx) = mpsc::channel();
+        let r2_engine = Arc::clone(&engine);
+        let r2 = std::thread::spawn(move || {
+            r2_engine.made_in_order(
+                2,
+                || {
+                    r2_entered_tx.send(()).unwrap();
+                    r2_finish_rx.recv().unwrap();
+                    Some("frame_2")
+                },
+                |_| {},
+            )
+        });
+        r2_entered_rx.recv().unwrap();
+        let pass_2 = engine
+            .made_in_order(2, || panic!("same frame must reuse pass_2"), |_| {})
+            .expect("frame 2 recorder must receive pass_2");
+        assert_ne!(pass_1, pass_2);
+
+        // Submitter for frame 1 arrives after pass_2 has already started recording.
+        let (w1_done_tx, w1_done_rx) = mpsc::channel();
+        let w1_engine = Arc::clone(&engine);
+        let w1 = std::thread::spawn(move || {
+            w1_done_tx.send(w1_engine.before_passes(&[pass_1])).unwrap();
+        });
+
+        // Must keep waiting while both refreshes are recording (past a 20 ms wait_timeout tick).
+        assert!(matches!(
+            w1_done_rx.recv_timeout(Duration::from_millis(40)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+
+        // Frame 2 finishes first and notifies `made`; frame 1 waiter must stay blocked.
+        r2_finish_tx.send(()).unwrap();
+        assert_eq!(r2.join().unwrap(), Some(pass_2));
+        assert!(matches!(
+            w1_done_rx.recv_timeout(Duration::from_millis(40)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+
+        // Frame 2's completed pass can be consumed without waiting on frame 1.
+        assert_eq!(engine.before_passes(&[pass_2]), vec!["frame_2"]);
+
+        // Releasing frame 1 unblocks its waiter with its recorded pass.
+        r1_finish_tx.send(()).unwrap();
+        assert_eq!(r1.join().unwrap(), Some(pass_1));
+        assert_eq!(
+            w1_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("frame 1 waiter must wake"),
+            vec!["frame_1"]
+        );
+        w1.join().unwrap();
+        assert!(engine.lock().recording.is_empty());
+    }
+
+    #[test]
+    fn overlapping_order_refreshes_keep_waiting_for_second_when_first_finishes_first() {
+        let engine = Arc::new(Engine::<&'static str>::new());
+
+        let (r1_entered_tx, r1_entered_rx) = mpsc::channel();
+        let (r1_finish_tx, r1_finish_rx) = mpsc::channel();
+        let r1_engine = Arc::clone(&engine);
+        let r1 = std::thread::spawn(move || {
+            r1_engine.made_in_order(
+                10,
+                || {
+                    r1_entered_tx.send(()).unwrap();
+                    r1_finish_rx.recv().unwrap();
+                    Some("frame_10")
+                },
+                |_| {},
+            )
+        });
+        r1_entered_rx.recv().unwrap();
+        let pass_1 = engine
+            .made_in_order(10, || panic!("same frame must reuse pass_1"), |_| {})
+            .expect("frame 10 recorder must receive pass_1");
+
+        let (r2_entered_tx, r2_entered_rx) = mpsc::channel();
+        let (r2_finish_tx, r2_finish_rx) = mpsc::channel();
+        let r2_engine = Arc::clone(&engine);
+        let r2 = std::thread::spawn(move || {
+            r2_engine.made_in_order(
+                11,
+                || {
+                    r2_entered_tx.send(()).unwrap();
+                    r2_finish_rx.recv().unwrap();
+                    Some("frame_11")
+                },
+                |_| {},
+            )
+        });
+        r2_entered_rx.recv().unwrap();
+        let pass_2 = engine
+            .made_in_order(11, || panic!("same frame must reuse pass_2"), |_| {})
+            .expect("frame 11 recorder must receive pass_2");
+
+        // Submitter for frame 11 begins waiting before frame 10 completes.
+        let (w2_started_tx, w2_started_rx) = mpsc::channel();
+        let (w2_done_tx, w2_done_rx) = mpsc::channel();
+        let w2_engine = Arc::clone(&engine);
+        let w2 = std::thread::spawn(move || {
+            w2_started_tx.send(()).unwrap();
+            w2_done_tx.send(w2_engine.before_passes(&[pass_2])).unwrap();
+        });
+        w2_started_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Frame 10 finishes first; this must NOT unguard pass_2.
+        r1_finish_tx.send(()).unwrap();
+        assert_eq!(r1.join().unwrap(), Some(pass_1));
+        assert_eq!(engine.lock().recording, vec![pass_2]);
+        assert!(matches!(
+            w2_done_rx.recv_timeout(Duration::from_millis(40)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+
+        // Frame 10's completed pass is already ready to consume.
+        assert_eq!(engine.before_passes(&[pass_1]), vec!["frame_10"]);
+
+        // Releasing frame 11 wakes its waiter and returns frame_11.
+        r2_finish_tx.send(()).unwrap();
+        assert_eq!(r2.join().unwrap(), Some(pass_2));
+        assert_eq!(
+            w2_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("frame 11 waiter must wake"),
+            vec!["frame_11"]
+        );
+        w2.join().unwrap();
+        assert!(engine.lock().recording.is_empty());
+    }
+
+    #[test]
+    fn overlapping_order_refresh_panic_cleans_only_its_own_recording_entry() {
+        let engine = Arc::new(Engine::<&'static str>::new());
+
+        let (r1_entered_tx, r1_entered_rx) = mpsc::channel();
+        let (r1_finish_tx, r1_finish_rx) = mpsc::channel();
+        let r1_engine = Arc::clone(&engine);
+        let r1 = std::thread::spawn(move || {
+            r1_engine.made_in_order(
+                20,
+                || -> Option<&'static str> {
+                    r1_entered_tx.send(()).unwrap();
+                    r1_finish_rx.recv().unwrap();
+                    panic!("simulated refresh panic");
+                },
+                |_| {},
+            )
+        });
+        r1_entered_rx.recv().unwrap();
+        let pass_1 = engine
+            .made_in_order(20, || panic!("same frame must reuse pass_1"), |_| {})
+            .expect("frame 20 recorder must receive pass_1");
+
+        let (r2_entered_tx, r2_entered_rx) = mpsc::channel();
+        let (r2_finish_tx, r2_finish_rx) = mpsc::channel();
+        let r2_engine = Arc::clone(&engine);
+        let r2 = std::thread::spawn(move || {
+            r2_engine.made_in_order(
+                21,
+                || {
+                    r2_entered_tx.send(()).unwrap();
+                    r2_finish_rx.recv().unwrap();
+                    Some("frame_21")
+                },
+                |_| {},
+            )
+        });
+        r2_entered_rx.recv().unwrap();
+        let pass_2 = engine
+            .made_in_order(21, || panic!("same frame must reuse pass_2"), |_| {})
+            .expect("frame 21 recorder must receive pass_2");
+
+        let (w2_done_tx, w2_done_rx) = mpsc::channel();
+        let w2_engine = Arc::clone(&engine);
+        let w2 = std::thread::spawn(move || {
+            w2_done_tx.send(w2_engine.before_passes(&[pass_2])).unwrap();
+        });
+
+        // Release r1 so it panics: pass_1 must be cleaned up without unguarding pass_2.
+        r1_finish_tx.send(()).unwrap();
+        assert!(r1.join().is_err());
+        assert!(engine.before_passes(&[pass_1]).is_empty());
+        assert_eq!(engine.lock().recording, vec![pass_2]);
+        assert_eq!(
+            engine.made_in_order(21, || panic!("must still reuse pass_2"), |_| {}),
+            Some(pass_2)
+        );
+        assert!(matches!(
+            w2_done_rx.recv_timeout(Duration::from_millis(40)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+
+        r2_finish_tx.send(()).unwrap();
+        assert_eq!(r2.join().unwrap(), Some(pass_2));
+        assert_eq!(
+            w2_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("frame 21 waiter must wake"),
+            vec!["frame_21"]
+        );
+        w2.join().unwrap();
+        assert!(engine.lock().recording.is_empty());
     }
 }
