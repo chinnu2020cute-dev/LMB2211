@@ -53,6 +53,9 @@ fn rendered_hash(scene: Scene, width: u32, height: u32) -> String {
 
 #[test]
 fn procedural_1080p_scenes_match_their_goldens() {
+    // The golden hashes were captured with the English UI. Force English so the
+    // comparison does not depend on the display language of the test machine.
+    larp_ui::i18n::set_language(Some("en"));
     let mismatches: Vec<String> = GOLDENS_1080P
         .iter()
         .filter_map(|(scene, golden)| {

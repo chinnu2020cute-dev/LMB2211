@@ -462,7 +462,9 @@ impl AppState {
         } else {
             ""
         };
-        let sub_line = format!("{}{} · {}", entry.display_dir, badge, entry.description);
+        let badge = larp_ui::i18n::tr(badge);
+        let desc = larp_ui::i18n::tr(&entry.description);
+        let sub_line = format!("{}{} · {}", entry.display_dir, badge.as_ref(), desc.as_ref());
         let sub_fit = fit(p, &sub_line, 474., font::CAPTION_REG);
         label(p, &sub_fit, r.x + 16., r.y + 47., font::CAPTION_REG, MUTED);
 
@@ -619,7 +621,8 @@ impl AppState {
                     font::LABEL,
                     if sel.enabled { MOD_TAG } else { MUTED },
                 );
-                let loc = format!("Folder: {}  ({})", sel.display_dir, sel.loader);
+                let loader = larp_ui::i18n::tr(&sel.loader);
+                let loc = format!("Folder: {}  ({})", sel.display_dir, loader.as_ref());
                 let loc_fit = fit(p, &loc, SIDE_W - 32., font::LABEL_REG);
                 label(p, &loc_fit, ir.x + 16., ir.y + 84., font::LABEL_REG, MUTED);
                 if rem_h >= 168. {

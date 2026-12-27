@@ -82,13 +82,18 @@ fn fitting_prefix(p: &mut Painter, s: &str, w: f32, token: TypeToken) -> usize {
     boundaries[lo]
 }
 fn ellipsize(p: &mut Painter, s: &str, w: f32, token: TypeToken) -> String {
+    // Shorten the text the painter will draw, so a translated label is cut at a
+    // translated width instead of leaving a half-translated sentence.
+    let shown = larp_ui::i18n::tr(s);
+    let s = shown.as_ref();
     let budget = (w - p.measure("…", token, false)).max(0.);
     let end = fitting_prefix(p, s, budget, token);
     format!("{}…", &s[..end])
 }
 pub(super) fn fit(p: &mut Painter, s: &str, w: f32, token: TypeToken) -> String {
-    if p.measure(s, token, false) <= w {
-        return s.to_owned();
+    let shown = larp_ui::i18n::tr(s);
+    if p.measure(shown.as_ref(), token, false) <= w {
+        return shown.into_owned();
     }
     ellipsize(p, s, w, token)
 }
@@ -624,7 +629,7 @@ impl AppState {
         );
         let badge = Rect::new(x + 48., y + 25., 46., 30.);
         p.gradient(badge, GRAD, 45., RADIUS_SM);
-        p.text_center("LMB", badge.x + badge.w * 0.5, y + 47., font::CAPTION, DARK);
+        p.text_center_raw("LMB", badge.x + badge.w * 0.5, y + 47., font::CAPTION, DARK);
         label(p, "LAUNCHER", badge.right() + 11., y + 48., font::HEADING, WHITE);
         if matches!(self.page, Page::Launching | Page::Crash) {
             return;
@@ -1705,7 +1710,11 @@ impl AppState {
                         .into_iter()
                         .find(|(token, _)| *token == truth.effective)
                         .map_or_else(|| truth.effective.clone(), |(_, label)| label);
-                    let status = format!("{name} · {effective}");
+                    let status = format!(
+                        "{} · {}",
+                        larp_ui::i18n::tr(name),
+                        larp_ui::i18n::tr(effective.as_str())
+                    );
                     let value = fit(p, &status, SIDE_W - 40., font::LABEL);
                     label(p, &value, r.x + 20., top, font::LABEL, ink(CYAN));
                     top += 26.;
@@ -2240,7 +2249,7 @@ impl AppState {
         };
         let heading = format!(
             "{} · {size_str}",
-            match source {
+            larp_ui::i18n::tr(match source {
                 frontier::CacheDirSource::Override(_) => "Override folder (lmb.toml)",
                 frontier::CacheDirSource::Inherited(_) => "Environment folder (LARP_CACHE_DIR)",
                 frontier::CacheDirSource::Metadata(_) if portable => {
@@ -2254,7 +2263,8 @@ impl AppState {
                         "Default folder"
                     }
                 }
-            }
+            })
+            .as_ref()
         );
         label(p, &heading, r.x + 20., r.y + 32., font::LABEL, SUB);
         let t = fit(p, &dir.display().to_string(), r.w - 40., font::BODY_REG);

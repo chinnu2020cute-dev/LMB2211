@@ -1832,7 +1832,11 @@ impl AppState {
     fn set_row(&mut self, i: usize, v: &str) -> Result<()> {
         let row = ROWS[i];
         ensure!(self.enabled(i) && row.accepts(v), "Setting unavailable");
-        let note = format!("{} · {}", row.title, row.label(v));
+        let note = format!(
+            "{} · {}",
+            larp_ui::i18n::tr(row.title),
+            larp_ui::i18n::tr(&row.label(v))
+        );
         self.edit(&note, |cfg| {
             row.set(cfg, v);
             if row.key == "prewarm_tier" {
