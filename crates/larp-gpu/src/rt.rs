@@ -997,9 +997,12 @@ const C_POST_COMPACTABLE: usize = 53;
 /// Updates given no compacted size: their structure is not compacted again and the title asks
 /// none ([`takes_size`]).
 const C_UPDATE_UNSIZED: usize = 54;
+/// Copies in the compacting mode made as clones because the source is kept whole
+/// ([`kept_whole`]).
+const C_COMPACT_WHOLE: usize = 55;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 55;
+const C_REFUSED: usize = 56;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -4867,14 +4870,40 @@ pub(crate) fn own_compaction() -> bool {
         return own_compaction_without_dedicated_memory(&ON, raw.as_deref());
     }
     *ON.get_or_init(|| {
-        let on = switch_or(raw.as_deref(), own_compaction_default(vendor_id == Some(AMD_VENDOR_ID)));
+        // Not `host_facts`: that caches its answer, and this can run before the host is up.
+        let (wine, nvidia) = (
+            crate::host::on_wine(),
+            crate::host::host_if_initialized().is_some_and(|h| h.is_discrete_nvidia()),
+        );
+        let on = switch_or(raw.as_deref(), own_compaction_default(vendor_id == Some(AMD_VENDOR_ID), wine, nvidia));
         tracing::info!(
             on,
             amd = vendor_id == Some(AMD_VENDOR_ID),
+            nvidia_wine = wine && nvidia,
             "host ray tracing: static BLAS compaction (LARP_RT_OWN_COMPACTION)"
         );
         on
     })
+}
+
+/// Whether static bottom levels are compacted by us when `LARP_RT_OWN_COMPACTION` is unset:
+/// not on AMD, and not on NVIDIA under Wine. VODKA compacts prebuilt structures only on native
+/// NVIDIA (never under Wine) and, since 0.9.0, not on RTX 50 either: the copies caused device
+/// loss there (skuza-oss/vodka #4149, #4322); on Linux an RTX 5070 hung with Xid 109 CTX
+/// SWITCH TIMEOUT after 23 minutes with this on (256,000 compactions).
+/// Also off while a GPU capture tool is loaded (upstream 0.9.0).
+fn own_compaction_default(amd: bool, wine: bool, nvidia: bool) -> bool {
+    !amd && !(wine && nvidia) && !crate::pix::gpu_capturer_loaded()
+}
+
+#[cfg(test)]
+#[test]
+fn own_compaction_is_off_by_default_on_amd_and_on_nvidia_under_wine() {
+    assert!(!own_compaction_default(true, false, false));
+    assert!(!own_compaction_default(true, true, false));
+    assert!(!own_compaction_default(false, true, true));
+    assert!(own_compaction_default(false, false, true));
+    assert!(own_compaction_default(false, true, false));
 }
 
 #[cold]
@@ -4883,11 +4912,9 @@ fn own_compaction_without_dedicated_memory(on: &OnceLock<bool>, raw: Option<&str
     let Some(host) = crate::host::host_if_initialized() else {
         return switch_or(raw, false);
     };
-    *on.get_or_init(|| switch_or(raw, own_compaction_default(host.is_amd())))
-}
-
-fn own_compaction_default(amd: bool) -> bool {
-    !amd && !crate::pix::gpu_capturer_loaded()
+    *on.get_or_init(|| {
+        switch_or(raw, own_compaction_default(host.is_amd(), crate::host::on_wine(), host.is_discrete_nvidia()))
+    })
 }
 
 fn parse_switch_word(raw: Option<&str>) -> Option<bool> {
@@ -5414,10 +5441,16 @@ impl StaticCompactions {
         let mut seen = crate::host::FastSet::default();
         let pre: Vec<_> = copies.iter().flat_map(|(_, old, _, new)| [&old.resource, &new.resource])
             .filter(|res| seen.insert(res.as_raw() as usize)).map(uav_barrier_for).collect();
+        // Under Wine the UAV barriers do not reach the copy stage (see `structure_copy_wait`):
+        // the copies are bracketed by waits that name it.
+        let list7 = crate::host::on_wine().then(|| list.cast::<ID3D12GraphicsCommandList7>()).transpose()?;
         // SAFETY: the caller supplies an open DIRECT list. The plan reserves
         // every source and destination range until the copy lands or is abandoned.
         unsafe {
             l4.ResourceBarrier(&pre);
+            if let Some(list7) = &list7 {
+                crate::barriers::wait_raw(list7, crate::barriers::Wait::StructureCopyBefore);
+            }
             for (_, old, _, new) in copies {
                 l4.CopyRaytracingAccelerationStructure(new.gpu, old.gpu, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
             }
@@ -5427,6 +5460,9 @@ impl StaticCompactions {
             .filter(|res| seen.insert(res.as_raw() as usize)).map(uav_barrier_for).collect();
         // SAFETY: the destination resources are held by the plan.
         unsafe { l4.ResourceBarrier(&post) };
+        if let Some(list7) = &list7 {
+            crate::barriers::wait_raw(list7, crate::barriers::Wait::StructureCopyAfter);
+        }
         Ok(())
     }
 
@@ -5514,8 +5550,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
         let compact = (mode == COMPACT)
             .then(|| {
-                if !from.compactable {
-                    C[C_COMPACT_UNFLAGGED].fetch_add(1, Ordering::Relaxed);
+                if let Some(why) = AsClone::of(from.compactable, || keeps_whole(from.updatable)) {
+                    why.count();
                     return None;
                 }
                 let n = from.compacted_size();
@@ -5583,6 +5619,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             || compact.unwrap_or(from.size) != size
             || (compact.is_some() && (!from.compactable || from.compacted_size() != compact))
         {
+            gone(m, dest);
+            return;
+        }
+        // (rebuilt to take updates since its size was read: not compacted, and too small a
+        // range for a clone)
+        if compact.is_some() && keeps_whole(from.updatable) {
             gone(m, dest);
             return;
         }
@@ -5687,6 +5729,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 let pre_barriers = pre_targets.map(uav_barrier_for);
                 l4.ResourceBarrier(&pre_barriers[..pre_len]);
             }
+            structure_copy_wait(l, crate::barriers::Wait::StructureCopyBefore);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         if !share_range && let (Some(f), Some(r)) = (&from_range, &copy_pass_range) {
@@ -5718,6 +5761,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
             }
         }
+        structure_copy_wait(l, crate::barriers::Wait::StructureCopyAfter);
         l.keep(&from_resource);
         l.keep(&resource);
         keep_span(l, &from_span);
@@ -6807,9 +6851,15 @@ fn record_jobs(
     );
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
-    if !writes.is_empty() {
+    let copied = !writes.is_empty();
+    if copied {
         write_copies(&ready.copies, l, &jobs, &writes);
         passes = true;
+    }
+    // A workaround for the driver, not a D3D12 hazard ([`barrier_after_copies`]).
+    if barrier_here(copied) {
+        // SAFETY: an open list.
+        unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
     let lean = lean_barriers();
@@ -7723,7 +7773,11 @@ fn plan_job_builds(l: &HostList, jobs: &mut [Job], plan: BuildPlanning<'_>) {
                 flags |= 0x20;
             }
         }
-        let inputs = host_inputs_with(job.top, flags, job.count, &job.geometries, instance_descs, allow_ptlas_inputs);
+        // The driver's flags for this build: an update of a structure kept whole loses
+        // ALLOW_COMPACTION ([`update_driver_flags`]); the map keeps the title's flags.
+        let driver_flags = update_driver_flags(flags, flags & 0x20 != 0 && keeps_whole(flags & ALLOW_UPDATE != 0));
+        let inputs =
+            host_inputs_with(job.top, driver_flags, job.count, &job.geometries, instance_descs, allow_ptlas_inputs);
         let updating = flags & 0x20 != 0;
         // An update leaves its structure as compactable as it was: a compacted one is not
         // compacted again ([`copied`]).
@@ -7956,6 +8010,16 @@ fn plan_job_builds(l: &HostList, jobs: &mut [Job], plan: BuildPlanning<'_>) {
         if updating && m.get(&job.dest).is_some_and(Structure::resized) {
             C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
         }
+        // One kept whole ([`kept_whole`]), built in full or updated: its compacted size is
+        // its full size (the prebuild's), written here and not asked of the card, so the
+        // title sizes its compaction copy's destination to that and the copy is a clone.
+        if let (true, Some((p, s))) = (sized_here(slot.is_some(), flags, keeps_whole), &slot) {
+            // SAFETY: the mapping of the call's post-build buffer, a qword a compactable
+            // build; no query writes this one ([`record_direct_job_builds`]), and it is
+            // written under the map's lock before `put` below (a compaction copy reads it
+            // from the map).
+            unsafe { std::ptr::write_volatile(p.data.cast::<u64>().add(*s as usize), info.ResultDataMaxSizeInBytes) };
+        }
         let (compacted, updated) =
             if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
         let compactable = if updating {
@@ -7975,7 +8039,7 @@ fn plan_job_builds(l: &HostList, jobs: &mut [Job], plan: BuildPlanning<'_>) {
                 lease,
                 span,
                 top: job.top,
-                updatable: flags & 0x1 != 0,
+                updatable: flags & ALLOW_UPDATE != 0,
                 build_flags: flags & !0x20,
                 geom_sig,
                 holds,
@@ -8376,9 +8440,12 @@ fn record_direct_job_builds(
                     None => segment = None,
                 }
             }
-            let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                DestBuffer: post_gpu + 8 * u64::from(s),
-                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+            // (none for one kept whole: the CPU wrote its size, [`sized_here`])
+            let info = slot.filter(|_| !sized_here(true, desc.Inputs.Flags.0 as u32, keeps_whole)).map(|s| {
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                    DestBuffer: post_gpu + 8 * u64::from(s),
+                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                }
             });
             if nvapi_triangles(&jobs[*k].geometries) {
                 if !crate::nvapi::build_blas_ex(l4, desc, info.as_ref()) {
@@ -8596,6 +8663,159 @@ fn refit_every_from(value: Option<&str>) -> u32 {
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+/// D3D12's (and the title's build descriptions') `ALLOW_UPDATE` build flag.
+const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+
+// Ported from larpcity/larp#6204 (keep updatable acceleration structures whole and order the
+// RT copy, Xid 13/109 on NVIDIA under vkd3d-proton).
+
+/// Whether a build call puts a UAV barrier between its copies of the positions
+/// ([`write_copies`]) and its first build: on an NVIDIA card under Wine, when the call recorded
+/// copies.
+///
+/// D3D12 needs none there: the copies and the builds share no memory but their inputs
+/// (vertices, indices, transforms), which both only read; the copies write only the pool, which
+/// no build reads, and the builds write only their structures, scratch and compacted sizes.
+///
+/// The barrier is for the driver: on NVIDIA under vkd3d-proton, builds recorded right after the
+/// copies' dispatches with no barrier between them can hang the card (Xid 109 CTX SWITCH
+/// TIMEOUT), and making the copies finish first avoids that hang. Native Windows records none,
+/// and other vendors none until such a hang is shown there.
+fn barrier_after_copies(copied: bool, wine: bool, nvidia: bool) -> bool {
+    copied && wine && nvidia
+}
+
+/// [`barrier_after_copies`] on this host; said once.
+fn barrier_here(copied: bool) -> bool {
+    let HostFacts { wine, nvidia } = host_facts();
+    let barrier = barrier_after_copies(copied, wine, nvidia);
+    if barrier {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("host ray tracing: builds wait for the position copies (NVIDIA under Wine)");
+        });
+    }
+    barrier
+}
+
+/// What host workarounds ask of this host: Wine, and the card's vendor.
+#[derive(Clone, Copy)]
+struct HostFacts {
+    /// It runs under Wine.
+    wine: bool,
+    /// Its card is a discrete NVIDIA one.
+    nvidia: bool,
+}
+
+/// This host's [`HostFacts`]; asked once.
+fn host_facts() -> HostFacts {
+    static FACTS: OnceLock<HostFacts> = OnceLock::new();
+    *FACTS.get_or_init(|| HostFacts {
+        wine: crate::host::on_wine(),
+        nvidia: host().is_some_and(|h| h.is_discrete_nvidia()),
+    })
+}
+
+/// Whether a structure is kept whole: on an NVIDIA card under Wine, one built with
+/// `ALLOW_UPDATE`. Its compacted size is answered as its full size (written by the CPU, no
+/// post-build query, for its full build and its updates alike) and a compaction copy of it is
+/// a clone, so no compacted structure is ever updated in place. D3D12 allows such updates, but
+/// on NVIDIA under vkd3d-proton they fault (Xid 13 / 109 with reads of never-bound addresses)
+/// once the title updates its compacted skinned structures every frame; other vendors keep the
+/// memory compaction saves until the fault is shown there.
+fn kept_whole(updatable: bool, wine: bool, nvidia: bool) -> bool {
+    updatable && wine && nvidia
+}
+
+/// Whether a build with these flags has its compacted size written by the CPU, so no
+/// post-build query is attached to it: one with a compacted size's qword (`slot`) that is kept
+/// whole (`whole`, given whether it takes updates: [`keeps_whole`]).
+fn sized_here(slot: bool, flags: u32, whole: impl FnOnce(bool) -> bool) -> bool {
+    slot && whole(flags & ALLOW_UPDATE != 0)
+}
+
+/// Why a compaction copy is made as a clone, each counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AsClone {
+    /// Its source was built without `ALLOW_COMPACTION`.
+    Unflagged,
+    /// Its source is kept whole ([`kept_whole`]).
+    Whole,
+}
+
+impl AsClone {
+    /// Why a compaction copy of a source is made as a clone (`compactable`: built with
+    /// `ALLOW_COMPACTION`; `whole`: whether it is kept whole, [`keeps_whole`]); `None`: it
+    /// compacts, to the size the card wrote.
+    fn of(compactable: bool, whole: impl FnOnce() -> bool) -> Option<Self> {
+        if !compactable {
+            Some(Self::Unflagged)
+        } else if whole() {
+            Some(Self::Whole)
+        } else {
+            None
+        }
+    }
+
+    /// A compaction copy made as a clone for this reason.
+    fn count(self) {
+        let at = match self {
+            Self::Unflagged => C_COMPACT_UNFLAGGED,
+            Self::Whole => C_COMPACT_WHOLE,
+        };
+        C[at].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// [`kept_whole`] on this host; said once.
+/// The flags an update (`PERFORM_UPDATE`) of a structure kept whole ([`kept_whole`]: NVIDIA
+/// under Wine) is given to the driver with: without `ALLOW_COMPACTION`. NVIDIA can hang (Xid
+/// 109) on that flag during an update (skuza-oss/vodka `resolved_build_flags`, the same rule
+/// for every NVIDIA card there). Such a structure is never compacted and its compacted size is
+/// written by the CPU ([`sized_here`]), so no post-build query reads the flag. The map, the
+/// update's compatibility and the title's answers keep the title's flags.
+/// `LARP_RT_UPDATE_COMPACTION_FLAG=1` passes the flag as the title gave it.
+fn update_driver_flags(flags: u32, whole_update: bool) -> u32 {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    let keep = *KEEP.get_or_init(|| {
+        let keep = std::env::var("LARP_RT_UPDATE_COMPACTION_FLAG").is_ok_and(|v| v.trim() == "1");
+        if !keep {
+            tracing::info!(
+                "host ray tracing: NVIDIA under Wine, updates are given to the driver without ALLOW_COMPACTION \
+                 (LARP_RT_UPDATE_COMPACTION_FLAG=1 keeps it)"
+            );
+        }
+        keep
+    });
+    update_driver_flags_with(flags, whole_update, keep)
+}
+
+fn update_driver_flags_with(flags: u32, whole_update: bool, keep: bool) -> u32 {
+    if whole_update && !keep { flags & !ALLOW_COMPACTION } else { flags }
+}
+
+#[cfg(test)]
+#[test]
+fn whole_updates_reach_the_driver_without_the_compaction_flag() {
+    let update = ALLOW_UPDATE | ALLOW_COMPACTION | 0x20;
+    assert_eq!(update_driver_flags_with(update, true, false), ALLOW_UPDATE | 0x20);
+    assert_eq!(update_driver_flags_with(update, true, true), update);
+    assert_eq!(update_driver_flags_with(update, false, false), update);
+    assert_eq!(update_driver_flags_with(ALLOW_UPDATE | 0x20, true, false), ALLOW_UPDATE | 0x20);
+}
+
+fn keeps_whole(updatable: bool) -> bool {
+    let HostFacts { wine, nvidia } = host_facts();
+    let whole = kept_whole(updatable, wine, nvidia);
+    if whole {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("host ray tracing: NVIDIA under Wine, structures that take updates are not compacted");
+        });
+    }
+    whole
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CompactionSource {
@@ -9034,6 +9254,19 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
     if !unnamed.is_empty() {
         let n = self::with(&ENDED, |e| unnamed.iter().filter(|a| e.contains_key(a)).count());
         C[C_NAMED_ENDED].fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+/// Records the wait `wait` on one side of a structure copy, under Wine only.
+/// vkd3d-proton turns the UAV barriers around the copy into a barrier on the
+/// build and trace stages. The Vulkan spec allows that, but on NVIDIA's
+/// driver it did not hold the copy back: loads that compact many structures
+/// faulted the card (an MMU fault at an address never mapped) until a barrier
+/// named the copy stage. On Windows the UAV barriers are enough, and nothing
+/// is recorded. (larpcity/larp#5996.)
+fn structure_copy_wait(l: &HostList, wait: crate::barriers::Wait) {
+    if crate::host::on_wine() {
+        crate::barriers::wait(l, wait);
     }
 }
 
@@ -10982,8 +11215,9 @@ pub(crate) fn report(frames: f64) {
             "  host ray tracing, the title's calls per frame: builds {:.2}, rehydrates {:.2}, copies {:.2}; \
              compaction copies {:.2} \
              ({:.2} MB compacted to {:.2} MB over these frames), compaction copies made as clones: source without \
-             ALLOW_COMPACTION {:.2}, its compacted size not read back yet {:.2}; updates of a structure whose update \
-             before left another compacted size than its build's {:.2} (taken to be 0); copies of another mode {:.2}; the \
+             ALLOW_COMPACTION {:.2}, its compacted size not read back yet {:.2}, source kept whole (NVIDIA, Wine) \
+             {:.2}; updates of a structure whose update before left another compacted size than its build's {:.2} \
+             (taken to be 0); copies of another mode {:.2}; the \
              title's asks for a compacted size {:.2}, given (copied into its readback) {:.2}, not given: structure \
              without ALLOW_COMPACTION {:.2}, no post-build buffer {:.2}, destination with no copy the title reads \
              {:.2}, the rest (no host structure built) {:.2}; asks of another type {:.2}; builds with \
@@ -10997,6 +11231,7 @@ pub(crate) fn report(frames: f64) {
             mb(C_COMPACTED_TO),
             per(C_COMPACT_UNFLAGGED),
             per(C_COMPACT_UNREAD),
+            per(C_COMPACT_WHOLE),
             per(C_UPDATE_RESIZED),
             per(C_COPY_OTHER_MODE),
             per(C_POST_ASKED),
@@ -13140,6 +13375,66 @@ mod compacted_size_slot_tests {
 }
 
 #[cfg(test)]
+mod kept_whole_tests {
+    use super::{ALLOW_UPDATE, AsClone, kept_whole, sized_here};
+    use std::cell::Cell;
+
+    #[test]
+    fn a_compaction_copy_of_a_source_kept_whole_is_a_clone_and_of_one_not_it_compacts() {
+        assert_eq!(AsClone::of(true, || true), Some(AsClone::Whole));
+        assert_eq!(AsClone::of(true, || false), None);
+    }
+
+    #[test]
+    fn an_unflagged_source_is_counted_unflagged_kept_whole_or_not() {
+        assert_eq!(AsClone::of(false, || false), Some(AsClone::Unflagged));
+        assert_eq!(AsClone::of(false, || true), Some(AsClone::Unflagged));
+    }
+
+    #[test]
+    fn a_compaction_copy_of_an_unflagged_source_never_asks_whether_it_is_kept_whole() {
+        let asked = Cell::new(false);
+        let whole = || {
+            asked.set(true);
+            true
+        };
+        assert_eq!(AsClone::of(false, whole), Some(AsClone::Unflagged));
+        assert!(!asked.get());
+    }
+
+    #[test]
+    fn a_build_with_no_compacted_size_qword_never_asks_whether_it_is_kept_whole() {
+        let asked = Cell::new(false);
+        let whole = |_| {
+            asked.set(true);
+            true
+        };
+        assert!(!sized_here(false, ALLOW_UPDATE, whole));
+        assert!(!asked.get());
+    }
+
+    #[test]
+    fn a_build_with_a_qword_is_sized_here_exactly_when_it_is_kept_whole() {
+        assert!(sized_here(true, ALLOW_UPDATE, |updatable| updatable));
+        assert!(!sized_here(true, 0, |updatable| updatable));
+        assert!(!sized_here(true, ALLOW_UPDATE, |_| false));
+    }
+
+    #[test]
+    fn on_nvidia_under_wine_a_structure_that_takes_updates_is_kept_whole() {
+        assert!(kept_whole(true, true, true));
+    }
+
+    #[test]
+    fn static_structures_native_windows_and_other_vendors_keep_compaction() {
+        assert!(!kept_whole(false, true, true));
+        assert!(!kept_whole(true, false, true));
+        assert!(!kept_whole(true, true, false));
+        assert!(!kept_whole(false, false, false));
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn m6_host_rt_copyback_replays_into_a_fresh_qword() {
     use crate::m6_host::{Member, retail};
@@ -13401,5 +13696,32 @@ mod decode_tests {
         for held in [u64::from(u32::MAX), u64::MAX] {
             assert_eq!(decode_room(held).checked_add(15), Some(u32::MAX));
         }
+    }
+}
+
+#[cfg(test)]
+mod barrier_after_copies_tests {
+    use super::barrier_after_copies;
+
+    #[test]
+    fn on_nvidia_under_wine_a_call_with_copies_asks_for_a_barrier() {
+        assert!(barrier_after_copies(true, true, true));
+    }
+
+    #[test]
+    fn calls_without_copies_put_none() {
+        assert!(!barrier_after_copies(false, true, true));
+        assert!(!barrier_after_copies(false, false, false));
+    }
+
+    #[test]
+    fn native_windows_puts_none() {
+        assert!(!barrier_after_copies(true, false, true));
+        assert!(!barrier_after_copies(true, false, false));
+    }
+
+    #[test]
+    fn other_vendors_under_wine_put_none() {
+        assert!(!barrier_after_copies(true, true, false));
     }
 }
