@@ -16,7 +16,13 @@ pub(crate) mod rig;
 mod tests;
 
 fn material_record_dwords() -> u32 {
-    record_dwords_for(std::env::var("LARP_PC_RECORD_MIB").ok().as_deref(), crate::pc_bindless::native_emit())
+    let mib = std::env::var("LARP_PC_RECORD_MIB").ok();
+    profile_record_dwords(mib.as_deref(), crate::pc_bindless::native_emit(), crate::pt::stable_profile())
+}
+
+fn profile_record_dwords(mib: Option<&str>, native: bool, stable: bool) -> u32 {
+    let default = (native && stable).then_some("256");
+    record_dwords_for(mib.or(default), native)
 }
 
 fn record_dwords_for(asked_mib: Option<&str>, native_emit: bool) -> u32 {

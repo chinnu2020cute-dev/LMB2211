@@ -218,6 +218,22 @@ pub(super) fn parse_rebuild_every(value: Option<&str>) -> u32 {
         .map_or(DEFAULT_REBUILD_EVERY, |n| n.clamp(1, MAX_REBUILD_EVERY))
 }
 
+fn profile_rebuild_every(value: Option<&str>, stable: bool) -> u32 {
+    match value {
+        None if stable => 1,
+        value => parse_rebuild_every(value),
+    }
+}
+
+#[test]
+fn stable_cadence_keeps_explicit_overrides_and_default_policy() {
+    assert_eq!(profile_rebuild_every(None, true), 1);
+    assert_eq!(profile_rebuild_every(None, false), DEFAULT_REBUILD_EVERY);
+    assert_eq!(profile_rebuild_every(Some("8"), true), 8);
+    assert_eq!(profile_rebuild_every(Some(" 30 "), true), 30);
+    assert_eq!(profile_rebuild_every(Some("bad"), true), DEFAULT_REBUILD_EVERY);
+}
+
 /// Whether persistent TLAS is enabled. Defaults on and honors explicit opt-outs.
 #[inline]
 pub(super) fn enabled() -> bool {
@@ -249,7 +265,9 @@ fn enabled_init(cell: &OnceLock<bool>) -> bool {
 pub(super) fn rebuild_every() -> u32 {
     static EVERY: OnceLock<u32> = OnceLock::new();
     *EVERY.get_or_init(|| {
-        parse_rebuild_every(std::env::var("LARP_PTLAS_REBUILD_EVERY").ok().as_deref())
+        let every = std::env::var("LARP_PTLAS_REBUILD_EVERY").ok();
+        // Keep all size, scratch and destination guards. Only the default cadence changes.
+        profile_rebuild_every(every.as_deref(), crate::pt::stable_profile())
     })
 }
 

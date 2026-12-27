@@ -353,29 +353,43 @@ pub(super) struct Pass {
 
 pub(super) struct Passes([Pass; PASSES]);
 
-#[cfg(pt_filtered_contact)]
-pub(super) fn filtered_contacts() -> [(&'static str, &'static [u8]); PASSES] {
+#[cfg(pt_stable_shaders)]
+pub(super) fn profile_shaders(stable: bool, filter: bool) -> [(&'static str, &'static [u8]); PASSES] {
     let mut shaders = SHADERS;
-    shaders[Lane::Indirect as usize] = (
-        "filtered indirect contact",
-        include_bytes!(concat!(env!("OUT_DIR"), "/pt_contact_filtered.dxil")),
-    );
+    if filter {
+        shaders[Lane::Indirect as usize] = (
+            "filtered indirect contact",
+            include_bytes!(concat!(env!("OUT_DIR"), "/pt_contact_filtered.dxil")),
+        );
+    }
+    if stable {
+        shaders[Lane::Sun as usize] = (
+            "early sun blocker",
+            include_bytes!(concat!(env!("OUT_DIR"), "/pt_sun_early.dxil")),
+        );
+        shaders[Lane::Guide as usize] = (
+            "early guide fill",
+            include_bytes!(concat!(env!("OUT_DIR"), "/pt_guide_early.dxil")),
+        );
+    }
     shaders
 }
 
 impl Passes {
     pub(super) fn new(device: &ID3D12Device) -> Result<Self, String> {
-        if super::config::opted_in(std::env::var_os("LARP_PT_AO_FILTERED").as_deref()) {
-            #[cfg(pt_filtered_contact)]
-            match Self::of_shaders(device, filtered_contacts()) {
+        let stable = super::stable_profile();
+        let filter = super::filtered_contacts_enabled();
+        if stable || filter {
+            #[cfg(pt_stable_shaders)]
+            match Self::of_shaders(device, profile_shaders(stable, filter)) {
                 Ok(passes) => {
-                    tracing::info!("PT filtered contact pipeline ready");
+                    tracing::info!(stable, filter, "PT optional pipelines ready");
                     return Ok(passes);
                 }
-                Err(error) => tracing::warn!(%error, "PT filtered contact unavailable, using default"),
+                Err(error) => tracing::warn!(%error, "PT optional shaders unavailable, using default shaders"),
             }
-            #[cfg(not(pt_filtered_contact))]
-            tracing::warn!("PT filtered contact requires a build with DXC, using default");
+            #[cfg(not(pt_stable_shaders))]
+            tracing::warn!("optional PT shaders require a build with DXC, using default shaders");
         }
         Self::of_shaders(device, SHADERS)
     }

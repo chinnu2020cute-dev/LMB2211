@@ -1629,18 +1629,18 @@ fn half_plane(y: f32, edge: f32, to: f32) -> [[f32; 3]; 3] {
     [[edge, y, -400.0], [edge, y, 400.0], [to, y, 0.0]]
 }
 
-#[cfg(pt_filtered_contact)]
+#[cfg(pt_stable_shaders)]
 #[test]
 #[ignore = "requires a ray tracing tier 1.1 device"]
 fn pt_contact_filter_preserves_light_and_reduces_variance() {
     let mut bench = bench();
     let host = bench.host;
     let passes = Passes::of_shaders(&host.device, gpu::SHADERS).unwrap();
-    let variants = gpu::filtered_contacts();
+    let variants = gpu::profile_shaders(false, true);
     for (i, shader) in variants.iter().enumerate() {
         assert_eq!(shader.1 != gpu::SHADERS[i].1, i == Lane::Indirect as usize);
     }
-    let filtered = if opted_in(std::env::var_os("LARP_PT_AO_FILTERED").as_deref()) {
+    let filtered = if super::filtered_contacts_enabled() {
         Passes::new(&host.device).unwrap()
     } else {
         Passes::of_shaders(&host.device, variants).unwrap()
@@ -1908,8 +1908,8 @@ fn pt_hw_rayquery_smoke() {
     let light_weak = indirect.shoot(&mut bench, &mut lights, &weak, [0.0; 3], 5);
     // CONTACT_LEVELS encodes integer hit counts. Keep a raw reference for that
     // assertion when testing the spatial resolve through the runtime switch.
-    let reference = (cfg!(pt_filtered_contact)
-        && opted_in(std::env::var_os("LARP_PT_AO_FILTERED").as_deref())
+    let reference = (cfg!(pt_stable_shaders)
+        && super::filtered_contacts_enabled()
         && std::env::var_os("LARP_PT_TEST_SHADERS").is_none())
         .then(|| Passes::of_shaders(&host.device, gpu::SHADERS).unwrap());
     let raw_light = reference.as_ref().map(|passes| {
@@ -2427,12 +2427,15 @@ fn guide_holes_misses_and_unknown_geometry_have_distinct_outcomes() {
         "stock > HOLE",
         "uncertain < t ? FOUND_UNKNOWN",
         "found == FOUND_NOTHING && Has(FAR_BOUND)",
-        "found == FOUND_NOTHING) hit_out[px] = SKY_HIT",
+        "if (found == FOUND_NOTHING) return SKY_HIT;",
+        "return found == FOUND_OPAQUE ? hit_t : stock;",
+        "hit_out[id.xy] = GuideDistance(id.xy);",
         "reflect(-to_eye, N)",
         "0xD5u",
     ] {
         assert!(src.contains(guard), "{guard}");
     }
+    assert_eq!(src.matches("hit_out[").count(), 1);
     let common = include_str!("shaders/pt_common.hlsli");
     assert!(common.contains("SKY_HIT       = 65504.0"));
     assert_eq!(unhalf(half(65504.)), 65504.);
@@ -3940,4 +3943,17 @@ fn a_new_owner_releases_only_the_outputs_it_does_not_trace() {
             }
         },
     );
+}
+
+#[cfg(pt_stable_shaders)]
+#[test]
+fn stable_shaders_leave_bounce_and_explicit_filter_override_alone() {
+    for stable in [false, true] {
+        for filter in [false, true] {
+            let shaders = gpu::profile_shaders(stable, filter);
+            for (i, changed) in [stable, filter, stable, false].into_iter().enumerate() {
+                assert_eq!(shaders[i].1 != gpu::SHADERS[i].1, changed);
+            }
+        }
+    }
 }

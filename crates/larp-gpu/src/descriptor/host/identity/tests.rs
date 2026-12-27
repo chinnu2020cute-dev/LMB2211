@@ -533,3 +533,12 @@ fn a_path_tracing_list_lets_freed_slots_go_once_it_has_landed() {
     list.release();
     assert!(crate::draw::native_free_horizon() > ticket);
 }
+
+#[test]
+fn stable_records_respect_the_native_path_and_explicit_budget() {
+    use super::profile_record_dwords;
+    assert_eq!(profile_record_dwords(None, true, true), 256 << 18);
+    assert_eq!(profile_record_dwords(Some("80"), true, true), 80 << 18);
+    assert_eq!(profile_record_dwords(None, false, true), 64 << 18);
+    assert_eq!(profile_record_dwords(None, true, false), 128 << 18);
+}

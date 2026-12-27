@@ -1,9 +1,10 @@
+#define PT_FIXED_COUNTS
 #include "pt_common.hlsli"
 
 Texture2D<float4>   in_stock : register(t2);
 RWTexture2D<float4> gi_out   : register(u0);
 
-#define OCCLUDER_RAY (RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH)
+#define OCCLUDER_RAY (RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH)
 
 static const uint  DIFFUSE_MASK = 0x58u;
 static const float CONTACT_NEAR = 0.05;
@@ -21,8 +22,9 @@ float Reach(float u) {
 
 bool Occluded(float3 origin, float3 dir, float reach) {
     RayQuery<OCCLUDER_RAY> query;
-    query.TraceRayInline(near_scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, DIFFUSE_MASK, MakeRay(origin, dir, RAY_START, reach));
-    while (query.Proceed()) {}
+    query.TraceRayInline(near_scene, RAY_FLAG_NONE, DIFFUSE_MASK, MakeRay(origin, dir, RAY_START, reach));
+    // This query skips procedural and non-opaque primitives, so no candidate can suspend it.
+    query.Proceed();
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
 
@@ -76,7 +78,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint samples = clamp(spp, 1u, 8u);
     uint hits = 0u;
     for (uint i = 0u; i < samples; ++i) {
-        float3 dir = CosineHemisphere(Ns, t, bt, OwenSobol2(i, seeds));
+        float3 dir = CosineHemisphere(Ns, t, bt, OwenSobol16(i, seeds));
         float reach = Reach((float(i) + ToUnit(NextUint(state))) / float(samples));
         if (dot(dir, Ng) > 0.0 && Occluded(origin, dir, reach)) ++hits;
     }
