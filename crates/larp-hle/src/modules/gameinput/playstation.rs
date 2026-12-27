@@ -192,8 +192,12 @@ static RELEASING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// Whether the startup trigger/notch/rumble hooks should be placed (active
 /// immediately if a DualSense is present, otherwise in standby until a
 /// DualSense connects). `false` when `LARP_DS_TRIGGERS=0`, or in auto
-/// mode when `LARP_DUALSENSE=0`.
+/// mode when `LARP_DUALSENSE=0`, unless Xbox impulse triggers play the
+/// effects too (`super::impulse`).
 pub fn hooks_enabled() -> bool {
+    if super::impulse::wants_effects() {
+        return true;
+    }
     match trigger_setting() {
         TriggerSetting::ForceOn | TriggerSetting::Test | TriggerSetting::Demo => true,
         TriggerSetting::Off | TriggerSetting::Auto => {
@@ -259,7 +263,7 @@ pub(super) fn clear_triggers() {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers::default();
 }
 
-fn clear_effects() {
+pub(super) fn clear_effects() {
     clear_triggers();
     *TITLE_LIGHTBAR
         .lock()
@@ -400,6 +404,11 @@ fn lock_triggers(slot: &'static std::sync::Mutex<Triggers>) -> Triggers {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The title's own trigger effects as they are, for `super::impulse`.
+pub(super) fn title_effects() -> Triggers {
+    lock_triggers(&HOOKED)
+}
+
 /// The effects to send: the title's own effects (from the hook) when it
 /// built any this frame, otherwise the trigger levels GameInput's
 /// `SetRumble` carries.
@@ -494,7 +503,7 @@ fn parse_trigger_rumble(raw: Option<&str>) -> TriggerRumble {
 static TRIGGER_STRENGTH_INIT: std::sync::Once = std::sync::Once::new();
 static TRIGGER_STRENGTH_PCT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(100);
 
-fn encode_intensity(intensity: super::ps5_trigger::Intensity) -> u8 {
+pub(super) fn encode_intensity(intensity: super::ps5_trigger::Intensity) -> u8 {
     use super::ps5_trigger::Intensity;
     match intensity {
         Intensity::Off => 0,
@@ -718,7 +727,7 @@ pub unsafe extern "system" fn apply_hook(
         unsafe { std::mem::transmute(original) };
     // SAFETY: forwarded from the title's call.
     let result = unsafe { original(pad, list) };
-    if enabled()
+    if (enabled() || super::impulse::wants_effects())
         && !RELEASING.load(Ordering::Acquire)
         && let Some(base) = crate::runtime::main_image()
     {
@@ -794,7 +803,8 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void, feedback: super::F
                 2 => Some(LIGHTBAR_DEFAULT),
                 _ => None,
             };
-            if let Some(colour) = colour {
+            // Captured for an Xbox pad's triggers alone, it is not wanted.
+            if let Some(colour) = colour.filter(|_| enabled()) {
                 *TITLE_LIGHTBAR
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(colour);

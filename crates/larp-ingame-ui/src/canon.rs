@@ -42,6 +42,7 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::WindowMode => Some(&Canon { section: "display", key: "window_mode", tokens: &["borderless", "fullscreen", "windowed"] }),
         SettingId::HdrBrightness => Some(&Canon { section: "display", key: "hdr_brightness", tokens: &["0.5", "0.55", "0.6", "0.65", "0.7", "0.75", "0.8", "0.85", "0.9", "0.95", "1", "1.05", "1.1", "1.15", "1.2", "1.25", "1.3", "1.35", "1.4", "1.45", "1.5", "1.55", "1.6", "1.65", "1.7", "1.75", "1.8", "1.85", "1.9", "1.95", "2", "0.25", "2.5", "3", "4"] }),
         SettingId::SharpenMode => Some(&Canon { section: "graphics", key: "sharpen_mode", tokens: &["nis", "cas"] }),
+        SettingId::XboxTriggers => Some(&Canon { section: "controls", key: "xbox_triggers", tokens: &["off", "on"] }),
         SettingId::DsTriggers => Some(&Canon { section: "controls", key: "ds_triggers", tokens: &["off", "on"] }),
         SettingId::DsHaptics => Some(&Canon { section: "controls", key: "ds_haptics", tokens: &["off", "on"] }),
         SettingId::DsPs5Feel => Some(&Canon { section: "controls", key: "ds_ps5_feel", tokens: &["auto", "on", "off"] }),

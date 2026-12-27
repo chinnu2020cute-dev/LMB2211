@@ -83,7 +83,22 @@ Connect the controller over USB or Bluetooth and start from `larp-launcher.exe` 
 
 ---
 
-## 3. Other controllers via SDL3
+## 3. Xbox impulse triggers
+
+The trigger motors of Xbox One and Xbox Series pads work without setup. Two things play on them, whichever is stronger:
+
+- The game's own trigger rumble, unchanged.
+- The PS5 trigger effects the game builds, turned into vibration. A gun trigger buzzes lightly up to its break point and kicks as it passes it. Resistance buzzes while you press, harder where the pull is heavier, and goes quiet when you hold still. Slow vibration (up to 20 Hz) is pulsed; faster vibration is a steady buzz.
+
+An impulse trigger only vibrates, so there is no real resistance. The motors run only while the game window has focus, and they need Windows 10 or later. With several pads connected, a pad's triggers start working once you use it. A pad presented by Steam Input or another remapper usually does not pass trigger vibration on.
+
+Turn them off or on with **Controls → Xbox trigger vibration** in `larp-launcher.exe`, or with the same row in the F10 menu, where it applies at once.
+
+To check a pad, choose **Tools → Open lmb.toml** in the launcher, add `LARP_XBOX_TRIGGERS = "test"` on its own line under `[overrides]` and save: LT then acts as a brake pedal and RT as a gun trigger, whatever the game does. (With `launcher.cmd` and no `lmb.toml`, put it in `env.ini`.) `game` keeps only the game's own trigger rumble, and `LARP_XBOX_TRIGGER_STRENGTH` (0-100) scales the vibration. An override wins over the Controls row, so remove the line when you are done. `logs\play.log` says `impulse triggers: driving this pad's trigger motors` once a pad is reached.
+
+---
+
+## 4. Other controllers via SDL3
 
 The Windows package includes `bin\SDL3.dll` for devices such as Switch Pro, 8BitDo and generic Bluetooth gamepads. The log records the SDL version and each connected pad. Set `LARP_SDL_PATH` in `env.ini` only if you need another SDL folder.
 
@@ -103,7 +118,7 @@ $env:SDL_GAMECONTROLLERCONFIG = "0500b7e67e0500000920000000006803,Nintendo Switc
 
 ---
 
-## 4. Native `mods\` Plugin Loader (DLL / ASI)
+## 5. Native `mods\` Plugin Loader (DLL / ASI)
 
 Enhanced `larp.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
 

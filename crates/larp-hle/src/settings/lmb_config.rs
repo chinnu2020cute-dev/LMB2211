@@ -2428,6 +2428,9 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
     if let Some(choice) = doc.get_str("controls", "pad_first_person") {
         push("LARP_PAD_FIRST_PERSON", choice.trim().to_ascii_lowercase());
     }
+    if doc.get_bool("controls", "xbox_triggers") == Some(false) {
+        push("LARP_XBOX_TRIGGERS", "0".to_owned());
+    }
     if let Some(b) = doc.get_bool("controls", "ds_haptics") {
         push("LARP_DS_HAPTICS", if b { "1" } else { "0" }.to_owned());
     }
@@ -3148,6 +3151,16 @@ vignette = true
         assert!(plan.clears("larp_skip_pipelines"));
         assert_eq!(set_by(&plan.resolve(|_| false), "LARP_WC_KEEP"), None);
         assert_eq!(set_by(&plan.resolve(|_| false), "LARP_SHED_DXIL").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn the_xbox_trigger_row_exports_only_off_and_an_override_wins() {
+        let exported = |doc: &str| set_by(&startup(doc, &[]), "LARP_XBOX_TRIGGERS");
+        assert_eq!(exported("[controls]\nxbox_triggers = false\n").as_deref(), Some("0"));
+        assert_eq!(exported("[controls]\nxbox_triggers = true\n"), None);
+        assert_eq!(exported(""), None);
+        let pinned = "[controls]\nxbox_triggers = false\n[overrides]\nLARP_XBOX_TRIGGERS = \"test\"\n";
+        assert_eq!(exported(pinned).as_deref(), Some("test"));
     }
 
     #[test]

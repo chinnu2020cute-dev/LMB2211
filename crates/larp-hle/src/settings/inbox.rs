@@ -3173,6 +3173,20 @@ fn apply_live_or_reset_setting(
             }
             SettingResult::ok(key, raw, ApplyStatus::Now, Some(lower))
         }
+        CoreId::XboxTriggers => {
+            if let Err(err) = check_ui_lock(s, UiSettingId::XboxTriggers, def) {
+                return SettingResult::bad(key, raw, err);
+            }
+            let on = match parse_bool_checked(&lower, key, raw) {
+                Ok(v) => v,
+                Err(bad) => return bad,
+            };
+            crate::modules::gameinput::set_xbox_triggers(on);
+            if let Err(err) = persist_if_asked(s, def, norm, persist) {
+                return SettingResult::bad(key, raw, err);
+            }
+            SettingResult::ok(key, raw, ApplyStatus::Now, Some(bool_str(on)))
+        }
         CoreId::DsHapticsGain => {
             crate::modules::gameinput::haptics::set_gain_db(Some(&lower), false);
             if let Err(err) = persist_if_asked(s, def, norm, persist) {
@@ -3545,8 +3559,8 @@ bad_line_without_equals
         let live_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::Live).count();
         let reset_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::FrameReset).count();
         let restart_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::Restart).count();
-        assert_eq!(REGISTRY.len(), 112);
-        assert_eq!(live_count, 67);
+        assert_eq!(REGISTRY.len(), 113);
+        assert_eq!(live_count, 68);
         assert_eq!(reset_count, 20);
         assert_eq!(restart_count, 25);
 
@@ -5075,6 +5089,7 @@ bad_line_without_equals
         let kept = crate::modules::gameinput::mixed_input_enabled();
 
         for id in [
+            CoreId::XboxTriggers,
             CoreId::DsHapticsGain,
             CoreId::DsSpeakerGain,
             CoreId::DsSpeaker,

@@ -27,7 +27,9 @@ use crate::{HleExport, HleModule};
 mod band;
 mod feedback;
 mod feel;
+mod impulse;
 pub(crate) use feel::ps5_feel_choice;
+pub(crate) use impulse::set_on as set_xbox_triggers;
 pub mod mouse;
 mod overlay;
 pub mod haptics;
@@ -123,13 +125,15 @@ pub(crate) use playstation::set_adaptive_triggers;
 pub(crate) use haptics::set_haptics;
 
 /// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
-/// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
+/// connected PlayStation and XInput pads and the trigger motors of Xbox pads,
+/// and stops USB PadHaptics streaming.
 /// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
 pub fn shutdown() {
     #[cfg(windows)]
     {
         haptics::stop();
         playstation::stop_rumble();
+        impulse::stop();
         host::stop_xinput_rumble();
     }
 }
@@ -882,11 +886,12 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency, plus trigger motors when DualSense
-            // adaptive triggers are not explicitly disabled (allows late-connected
-            // PlayStation pads to receive trigger rumble fallback too).
+            // Low and high frequency, plus trigger motors when Xbox impulse
+            // triggers or DualSense adaptive triggers are not explicitly
+            // disabled (allows late-connected PlayStation pads to receive
+            // trigger rumble fallback too).
             rumble_motors: if index < PADS {
-                if playstation::hooks_enabled() { 0xF } else { 0x3 }
+                if impulse::enabled() || playstation::hooks_enabled() { 0xF } else { 0x3 }
             } else {
                 0
             },
@@ -1032,6 +1037,8 @@ pub struct Hub {
     /// thread has not set yet, packed as [`Motors`] with the active [`Feedback`]
     /// generation so muting invalidates queued rumble immediately (#17).
     rumble: [AtomicU64; PADS],
+    /// The same for the trigger motors (left, right), for [`impulse`].
+    trigger_rumble: [AtomicU64; PADS],
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -1064,6 +1071,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
+            trigger_rumble: [const { AtomicU64::new(0) }; PADS],
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
@@ -1103,9 +1111,10 @@ impl Hub {
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
             let mut seen = [Feedback::current(); PADS];
+            let mut impulse = impulse::Driver::start();
             loop {
                 std::thread::sleep(POLL);
-                hub.rumble(&mut seen);
+                hub.rumble(&mut seen, impulse.as_mut());
             }
         });
         hub
@@ -1114,14 +1123,27 @@ impl Hub {
     /// Sets on the host the motor levels the title asked for since the last
     /// time, the newest per pad; on a feedback mute edge sends one explicit
     /// `(0, 0)` stop to every slot even if the title stops calling `SetRumble`.
-    fn rumble(&self, seen: &mut [Feedback; PADS]) {
+    /// Trigger motors follow, on pads that have them.
+    fn rumble(&self, seen: &mut [Feedback; PADS], mut impulse: Option<&mut impulse::Driver>) {
         let now = Feedback::current();
         for (slot, wanted) in self.rumble.iter().enumerate() {
             let req = Motors(wanted.swap(0, Ordering::Relaxed));
             if req.needs_send(&mut seen[slot], now) {
                 let (low, high) = req.speeds();
                 (lock(&self.rumbler))(slot, low, high);
+                if let Some(impulse) = impulse.as_mut() {
+                    impulse.body(slot, req, Instant::now());
+                }
             }
+        }
+        if let Some(impulse) = impulse {
+            for (slot, wanted) in self.trigger_rumble.iter().enumerate() {
+                let req = Motors(wanted.swap(0, Ordering::Relaxed));
+                if req.0 != 0 {
+                    impulse.triggers(slot, req);
+                }
+            }
+            impulse.tick(Instant::now());
         }
     }
 
@@ -1178,6 +1200,7 @@ impl Hub {
         let mut keys = bug_bundle_key(keys);
         let raw_pads = pads;
         let blocked = overlay_input(&mut pads, &mut keys) || larp_gpu::pipeline::holding_input();
+        impulse::polled(&connections, &raw_pads, blocked);
         if touch_enabled {
             let touch = touchpad::contact(connections, fingers);
             if let Some(touch) = touch {
@@ -1969,9 +1992,6 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped. XInput has none; SDL drives them
-// (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
-// The title sends trigger levels in slot 0x50.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1999,6 +2019,8 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     let asked = Instant::now();
     let wanted = feedback.motors(speed(low), speed(high));
     device.hub().rumble[device.index].store(wanted.0, Ordering::Relaxed);
+    let wanted = feedback.motors(speed(left_trigger), speed(right_trigger));
+    device.hub().trigger_rumble[device.index].store(wanted.0, Ordering::Relaxed);
     stats::rumble(asked.elapsed());
 }
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {

@@ -239,6 +239,7 @@ fn link(id: SettingId) -> Link {
         | SettingId::NoTearing
         | SettingId::BackgroundFps
         | SettingId::HdrAuto
+        | SettingId::XboxTriggers
         | SettingId::DsHapticsGain
         | SettingId::DsTriggerStrength
         | SettingId::DsTriggerRumble
@@ -828,6 +829,10 @@ fn dispatch_canon_live(field: Field, id: SettingId, token: &str) -> Result<Takes
                 SettingId::DlssNrSkin => {
                     let pct = token.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or(HostError::Rejected)?;
                     larp_gpu::nr::ask(3, Some((pct / 100.0).clamp(0.0, 1.0)));
+                    return Ok(Takes::Now);
+                }
+                SettingId::XboxTriggers => {
+                    crate::modules::gameinput::set_xbox_triggers(core::parse_tolerant_bool(token).unwrap_or(true));
                     return Ok(Takes::Now);
                 }
                 SettingId::DsHapticsGain => {
