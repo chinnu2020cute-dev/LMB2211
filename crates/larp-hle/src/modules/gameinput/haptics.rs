@@ -323,14 +323,15 @@ pub fn set_speaker_gain_db(raw: Option<&str>) {
 
 pub fn set_speaker_enabled(on: bool) {
     SPEAKER.store(on, Ordering::Release);
-    if !on {
-        clear_pending();
+    refresh_route_six();
+    if !on && let Some(ring) = lock_speaker().as_mut() {
+        ring.clear();
     }
 }
 
 pub fn set_police_radio(on: bool) {
     RADIO.store(on, Ordering::Release);
-    RADIO_GEN.fetch_add(1, Ordering::AcqRel);
+    refresh_route_six();
 }
 
 #[cfg(windows)]
@@ -2214,6 +2215,29 @@ mod tests {
         assert_eq!(PAD_GROUP.load(Ordering::SeqCst), group);
         assert_eq!(speaker_route(0, 6, 0), FAKE_PAD_ID as i32);
         assert_eq!(route_slot.load(Ordering::SeqCst), 6);
+        assert_eq!(radio_slot.load(Ordering::SeqCst), 1);
+
+        // The native selector reads the published slots, not route_six().
+        // Exercise live changes without reconnecting the controller.
+        let queued = || {
+            let mut ring = Ring::new(4);
+            ring.push(&[0.5], &[0.5]);
+            Some(ring)
+        };
+        *lock() = queued();
+        *lock_speaker() = queued();
+        set_speaker_enabled(false);
+        assert_eq!(route_slot.load(Ordering::SeqCst), 2);
+        assert_eq!(radio_slot.load(Ordering::SeqCst), 0);
+        assert_eq!(lock().as_ref().unwrap().len, 1);
+        assert_eq!(lock_speaker().as_ref().unwrap().len, 0);
+        set_speaker_enabled(true);
+        assert_eq!(route_slot.load(Ordering::SeqCst), 6);
+        assert_eq!(radio_slot.load(Ordering::SeqCst), 1);
+        set_police_radio(false);
+        assert_eq!(route_slot.load(Ordering::SeqCst), 6);
+        assert_eq!(radio_slot.load(Ordering::SeqCst), 0);
+        set_police_radio(true);
         assert_eq!(radio_slot.load(Ordering::SeqCst), 1);
 
         unsafe { make_pad_group(manager.as_ptr() as usize, fake_create, fake_register) };
