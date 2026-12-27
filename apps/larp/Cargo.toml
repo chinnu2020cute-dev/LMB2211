@@ -46,7 +46,9 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 windows = { workspace = true, features = ["Win32_Graphics_Direct3D12"] }
 
 [features]
-default = ["cli", "runtime-shader-compiler", "bcpack"]
+default = ["cli", "native-runtime"]
+# A native DLL can fall back to stock reads even after a successful texture bake.
+native-runtime = ["runtime-shader-compiler", "bcpack"]
 cli = ["dep:clap"]
 bcpack = ["larp-hle/bcpack"]
 runtime-shader-compiler = ["dep:larp-shader", "larp-gpu/runtime-shader-compiler", "larp-hle/runtime-shader-compiler"]

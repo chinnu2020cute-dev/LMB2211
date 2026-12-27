@@ -4106,6 +4106,25 @@ mod queue_tests {
 
     #[cfg(feature = "bcpack")]
     #[test]
+    fn bcpack_stock_read_decodes_into_the_requested_range() {
+        // One synthetic BC1 block. Use a memory source to exercise the stock
+        // decoder without a pack, a title archive or the global file-miss tally.
+        let source = [3u8; 96];
+        let mut out = [0xa5u8; 16];
+        let mut req = test_req(source.len() as u32, (1 << 1) | MEMORY_SOURCE);
+        req.source = source.as_ptr().cast();
+        req.destination = out.as_mut_ptr().cast();
+        req.destination_size = 8;
+        assert!(matches!(
+            execute_compressed(&req, Some(&Destination::Title), 1, 8, false),
+            Ok(Served::Decoded)
+        ));
+        assert_eq!(out[..8], [0, 0, 0, 0, 0x55, 0x55, 0x55, 0x55]);
+        assert_eq!(out[8..], [0xa5; 8]);
+    }
+
+    #[cfg(feature = "bcpack")]
+    #[test]
     fn bcpack_hard_fail_env_and_execute_reject_unbaked_request() {
         use std::ffi::OsStr;
 

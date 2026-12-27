@@ -118,6 +118,15 @@ unsafe extern "system" fn large_pages_before_mimalloc(
 static LARGE_PAGES_TLS_CALLBACK: unsafe extern "system" fn(*mut std::ffi::c_void, u32, *mut std::ffi::c_void) =
     large_pages_before_mimalloc;
 
+#[cfg(feature = "native-runtime")]
+#[test]
+fn native_runtime_includes_shader_compilation_and_bcpack() {
+    const {
+        assert!(cfg!(feature = "runtime-shader-compiler"));
+        assert!(cfg!(feature = "bcpack"));
+    }
+}
+
 #[cfg(test)]
 mod mimalloc_allocator_tests {
     #[test]
