@@ -17,6 +17,15 @@ larp-launcher.exe. Native Setup opens when the game files are not ready yet.
 Settings unlock once the game files are ready.
 
 
+## Missing dialogue on virtual surround speakers
+
+If nearby voices or footsteps disappear with mono off on a virtual 7.1 device,
+try setting `LARP_AUDIO_STEREO_DOWNMIX=1` before starting the launcher.
+Leave in-game mono off. This folds a 48 kHz float 7.1.4 static stream into its
+front left and right objects. It sacrifices surround separation and may clip
+loud passages. Stereo, 5.1 and dynamic streams pass through unchanged.
+Remove the variable and restart to restore the default output.
+
 ## Source
 
 The root workspace contains the runtime and shader baker. The desktop launcher is in [launcher](launcher/). The converter, texture baker, HAL and setup tools are in [tools](tools/). Run `git submodule update --init --recursive` before building the texture baker.
