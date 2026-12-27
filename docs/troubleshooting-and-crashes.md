@@ -67,6 +67,32 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **Fix:** Run `configure.cmd` first, check `Larp\options.ini`, and run `series-s.cmd` from an open Command Prompt window to read any error message printed.
 - **If the error says `options.ini: not an option: game_dir =`:** remove the `game_dir` line from `options.ini`. The launcher does not accept the game path as an `options.ini` setting; select the folder with `configure.cmd` (which writes `game-dir.txt`). When launching `larp.exe` directly, the equivalent runtime setting is the `LARP_GAME_DIR` environment variable.
 
+### F. Check shader warmup progress on Windows
+
+If the percentage stays the same, check the desktop launcher's progress file.
+
+1. Open PowerShell in the folder that contains `larp-launcher.exe`.
+2. Run these commands during shader warmup.
+
+   ```powershell
+   $progress = Get-Content -Raw .\logs\prewarm-progress.json | ConvertFrom-Json
+   $progress | Format-List pid, phase, done, total
+   Get-Process -Id $progress.pid | Format-List Id, ProcessName, StartTime
+   ```
+
+3. Wait 30 seconds.
+4. Run the commands again.
+
+Make sure the process name matches the game executable in both runs.
+Compare `done` only if these conditions apply.
+
+- The process ID and start time match across both runs.
+- Both runs show the same `total`.
+- Both runs show the same `phase`, either `loading_cache` or `prewarm`.
+
+If `done` increases, warmup made progress. For example, 58,530 and 58,559 of 60,619 both round to 97%.
+An unchanged count, a missing file or a read error does not prove that warmup stopped.
+
 ---
 
 ## 3. Diagnosing `exit -2147483645` (`0x80000003`) by Exact Crash Offset
