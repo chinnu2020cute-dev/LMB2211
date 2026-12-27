@@ -2380,7 +2380,7 @@ fn pad_data(image: &LoadedImage, t: &mut Targets) -> Result<()> {
         ps::ORIGINAL.store(original, Release);
         notch::BASE.store(base, Release);
         notch::LOG.store(ps::env_flag("LARP_PAD_EFFECTS_LOG") as usize, Release);
-        notch::set_active(ps::enabled());
+        notch::set_active(ps::vehicle_notch_enabled());
         t.put(0xd1ab6a, ptr!(notch::producer));
         // This updates only a non-executable function pointer slot.
         unsafe { larp_loader::ps5_rumble::install(base, image.info().size_of_image as usize, ps::enabled()) };

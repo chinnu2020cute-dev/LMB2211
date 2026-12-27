@@ -2447,6 +2447,9 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
     if let Some(b) = doc.get_bool("controls", "ds_triggers") {
         push("LARP_DS_TRIGGERS", if b { "1" } else { "0" }.to_owned());
     }
+    if let Some(b) = doc.get_bool("controls", "ds_speed_limiter") {
+        push("LARP_DS_SPEED_LIMITER", if b { "1" } else { "0" }.to_owned());
+    }
     if let Some(s) = doc.get_i64("controls", "ds_trigger_strength") {
         push("LARP_DS_TRIGGER_STRENGTH", s.clamp(0, 100).to_string());
     }
@@ -3942,6 +3945,20 @@ vignette = true
         let float_plan = build_startup_plan(&float_doc, false);
         let val = float_plan.menu_vars.iter().rev().find(|(n, _)| *n == "LARP_DS_SPEAKER_GAIN_DB").map(|(_, v)| v.as_str());
         assert_eq!(val, Some("12"));
+    }
+
+    #[test]
+    fn dualsense_speed_limiter_exports_independently_of_triggers() {
+        let doc = LmbDocument::parse("[controls]\nds_triggers = true\nds_speed_limiter = false\n");
+        let plan = build_startup_plan(&doc, false);
+        let find = |k: &str| plan.menu_vars.iter().rev().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!(find("LARP_DS_TRIGGERS"), Some("1"));
+        assert_eq!(find("LARP_DS_SPEED_LIMITER"), Some("0"));
+
+        let on_doc = LmbDocument::parse("[controls]\nds_speed_limiter = true\n");
+        let on_plan = build_startup_plan(&on_doc, false);
+        let on_val = on_plan.menu_vars.iter().rev().find(|(n, _)| *n == "LARP_DS_SPEED_LIMITER").map(|(_, v)| v.as_str());
+        assert_eq!(on_val, Some("1"));
     }
 
     #[test]

@@ -243,10 +243,36 @@ pub(super) fn connected() -> bool {
     }
 }
 
+/// Parses `LARP_DS_SPEED_LIMITER` (DualSense R2 vehicle notch / adaptive speed limiter):
+/// enabled by default; `0`/`off`/`false`/`no` disables it without affecting other
+/// adaptive trigger effects (#866).
+pub(super) fn parse_speed_limiter_enabled(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| {
+        v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    })
+}
+
+/// Whether the DualSense R2 adaptive speed limiter (`LARP_DS_SPEED_LIMITER`, default on)
+/// is enabled independently of general DualSense adaptive triggers (#866).
+pub fn speed_limiter_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        parse_speed_limiter_enabled(std::env::var("LARP_DS_SPEED_LIMITER").ok().as_deref())
+    });
+    *ENABLED
+}
+
+/// Whether the R2 vehicle notch hook should be active right now.
+pub fn vehicle_notch_enabled() -> bool {
+    enabled() && speed_limiter_enabled()
+}
+
 #[cfg(windows)]
 fn sync_active_hooks() {
     let active = enabled() && connected();
-    larp_loader::vehicle_notch::set_active(active);
+    larp_loader::vehicle_notch::set_active(active && speed_limiter_enabled());
     larp_loader::ps5_rumble::set_active(active);
 }
 
@@ -694,7 +720,7 @@ pub(super) fn install_hook() {
     // SAFETY: `base` is the mapped title image (`size` bytes) and title
     // code is not running yet.
     unsafe {
-        larp_loader::vehicle_notch::install(base, size, log, active);
+        larp_loader::vehicle_notch::install(base, size, log, active && speed_limiter_enabled());
         larp_loader::ps5_rumble::install(base, size, active);
     }
 }
@@ -3152,5 +3178,16 @@ mod tests {
         assert!(!should_send_audio_path(true, Some(AudioPath::Jack), wanted));
         assert!(should_send_audio_path(true, Some(AudioPath::Speaker), wanted));
         assert!(!should_send_audio_path(false, None, wanted));
+    }
+
+    #[test]
+    fn speed_limiter_defaults_on_and_honors_disable_tokens() {
+        use super::parse_speed_limiter_enabled;
+        for on in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("YES"), Some("auto")] {
+            assert!(parse_speed_limiter_enabled(on), "{on:?}");
+        }
+        for off in [Some("0"), Some("off"), Some("OFF"), Some(" false "), Some("no")] {
+            assert!(!parse_speed_limiter_enabled(off), "{off:?}");
+        }
     }
 }
