@@ -213,7 +213,17 @@ fn sm86_yields_to_framewarp(framewarp: bool, warp_with_fg: bool, explicit_dll: b
     unlocker_yields_to_framewarp(framewarp, explicit_dll) && !warp_with_fg
 }
 
+fn external_mfg_yields_to_dlss_int8_fg(int8_fg: bool) -> bool {
+    int8_fg
+}
+
 fn load_sm86() -> bool {
+    if external_mfg_yields_to_dlss_int8_fg(larp_hle::dlss::int8::fg_loaded()) {
+        tracing::info!(
+            "dlssg_for_sm86 skipped because DLSS INT8 frame generation is active (LARP_DLSS_INT8_FG=1)"
+        );
+        return false;
+    }
     let explicit = std::env::var_os("LARP_SM86_FG_DLL").filter(|value| !value.is_empty()).map(PathBuf::from);
     let explicit_dll = explicit.is_some();
     if !sm86_requested(std::env::var("LARP_SM86_FG").ok().as_deref(), explicit_dll) {
@@ -422,6 +432,24 @@ fn load_mfg() -> bool {
     let beside_proxy = (!explicit_dll).then(|| WINMM_PROXY.get().cloned()).flatten();
     let has_proxy = dll.is_some() || beside_proxy.is_some();
     let adjacent = winmm_beside_exe().filter(|path| path.is_file());
+    if external_mfg_yields_to_dlss_int8_fg(larp_hle::dlss::int8::fg_loaded()) {
+        let backend_named = std::env::var("LARP_FG_BACKEND")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        if !backend_named
+            && let Ok(dir) = larp_hle::slfg::find_runtime()
+        {
+            larp_hle::slfg::prefer();
+            tracing::info!(
+                streamline = %dir.display(),
+                "frame generation: Streamline backend picked for DLSS INT8 FG (LARP_FG_BACKEND is not set)"
+            );
+        }
+        tracing::info!(
+            "MFG Unlocker: external DLL skipped because DLSS INT8 frame generation is active (LARP_DLSS_INT8_FG=1)"
+        );
+        return adjacent.is_some();
+    }
     let same_path = |candidate: &Path, beside: &Path| {
         candidate.to_string_lossy().eq_ignore_ascii_case(&beside.to_string_lossy())
             || (explicit_dll && std::fs::canonicalize(candidate).ok().zip(std::fs::canonicalize(beside).ok())
@@ -895,6 +923,7 @@ fn plan_installed_mods() -> ModPlan {
 /// Load early proxies and mods under the host alias. Return title patching mods
 /// for the post-map phase, then restore the real host name.
 pub(crate) fn load_early(host: crate::host_name::Guard) -> DeferredMods {
+    larp_hle::dlss::int8::preload();
     let skip_adjacent_winmm = mods_disabled() || load_frame_generation_proxy(load_sm86, load_mfg, || {
         winmm_beside_exe().is_some_and(|path| is_unlocker_beside_sm86(&path, true))
     });
@@ -1665,5 +1694,11 @@ mod fg_choice_tests {
             |_| false,
         );
         assert_eq!(detect_external_achievement_mod(&unrelated), None);
+    }
+
+    #[test]
+    fn external_mfg_unlocker_yields_when_dlss_int8_fg_is_active() {
+        assert!(external_mfg_yields_to_dlss_int8_fg(true));
+        assert!(!external_mfg_yields_to_dlss_int8_fg(false));
     }
 }
