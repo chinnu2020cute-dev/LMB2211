@@ -1223,6 +1223,96 @@ fn source_inventory_counts_nested_archives() {
 }
 
 #[test]
+fn source_inventory_and_setup_skip_macos_appledouble_sidecars() {
+    let install = Install::new();
+    put(
+        &install
+            .source
+            .join("data/ttdb/graphics/._ttdb_graphics.ttpf"),
+        "AppleDouble",
+    );
+    put(
+        &install.source.join("data/ttdb/graphics/._UPPER.TTPF"),
+        "AppleDouble",
+    );
+    put(
+        &install.source.join("data/ttdb/graphics/ttdb_graphics.ttpf"),
+        "1234567",
+    );
+    put(&install.source.join("._common.rpf"), "AppleDouble");
+    put(&install.source.join("nested/._extra.RPF"), "AppleDouble");
+
+    assert!(!has_extension(
+        Path::new("data/ttdb/graphics/._ttdb_graphics.ttpf"),
+        "ttpf"
+    ));
+    assert!(has_extension(
+        Path::new("data/ttdb/graphics/ttdb._mid.ttpf"),
+        "ttpf"
+    ));
+
+    let source = inspect_source(&install.source).unwrap();
+    assert_eq!(source.content_archives, 1);
+    assert_eq!(source.texture_archives.len(), ARCHIVES.len() + 1);
+    assert!(
+        source
+            .texture_archives
+            .iter()
+            .any(|archive| archive.relative == "data/ttdb/graphics/ttdb_graphics.ttpf")
+    );
+    assert!(source.texture_archives.iter().all(|archive| {
+        !Path::new(&archive.relative)
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"._"))
+    }));
+    let expected: usize = ARCHIVES
+        .iter()
+        .map(|name| "tiled ".len() + name.len())
+        .sum();
+    assert_eq!(source.texture_bytes, expected as u64 + 7);
+
+    let (report, _) = install.set_up_with(&install.request());
+    let report = report.unwrap();
+    assert_eq!(report.textures_baked, ARCHIVES.len() + 1);
+    assert!(
+        install
+            .pack("data/ttdb/graphics/ttdb_graphics.txp")
+            .is_file()
+    );
+    assert!(
+        !install
+            .pack("data/ttdb/graphics/._ttdb_graphics.txp")
+            .exists()
+    );
+
+    put(
+        &install.pack("data/ttdb/graphics/._ttdb_graphics.txp"),
+        "AppleDouble",
+    );
+    let packs = texture_packs(&install.root).unwrap();
+    assert_eq!(packs.packs.len(), ARCHIVES.len() + 1);
+    assert!(packs.packs.iter().all(|path| {
+        !path
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"._"))
+    }));
+
+    for name in ARCHIVES
+        .iter()
+        .copied()
+        .chain(["data/ttdb/graphics/ttdb_graphics.ttpf"])
+    {
+        fs::remove_file(install.source.join(name)).unwrap();
+    }
+    fs::remove_file(install.source.join("common.rpf")).unwrap();
+    let error = inspect_source(&install.source).unwrap_err();
+    let incomplete = error.downcast_ref::<SourceIncomplete>().unwrap();
+    assert_eq!(incomplete.missing.len(), 2, "{incomplete}");
+    assert!(format!("{error}").contains(".rpf"), "{error}");
+    assert!(format!("{error}").contains(".ttpf"), "{error}");
+}
+
+#[test]
 fn missing_tools_and_unsafe_locations_are_refused() {
     for name in [
         CONVERTER,

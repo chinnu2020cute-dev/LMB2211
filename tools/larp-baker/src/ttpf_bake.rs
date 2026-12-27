@@ -74,15 +74,22 @@ pub fn archives(game_dir: &Path, only: Option<&str>) -> Result<Vec<(PathBuf, Str
     Ok(out)
 }
 
+/// Skip macOS AppleDouble (`._*`) sidecar files before matching `.ttpf`.
+fn is_apple_double(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"._"))
+}
+
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         if entry.file_type()?.is_dir() {
             walk(&path, out)?;
-        } else if path
-            .extension()
-            .is_some_and(|x| x.eq_ignore_ascii_case("ttpf"))
+        } else if !is_apple_double(&path)
+            && path
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("ttpf"))
         {
             out.push(path);
         }
@@ -1562,5 +1569,40 @@ mod tests {
             .as_secs();
         let secs = (ticks - FILETIME_UNIX_EPOCH) / 10_000_000;
         assert!(secs.abs_diff(now) < 3600, "{secs} vs {now}");
+    }
+
+    #[test]
+    fn appledouble_ttpf_sidecars_are_skipped_by_archives_and_bake() {
+        let built = retail_archive(8, &[Enc::Raw]);
+        let appledouble = [0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00];
+        let tmp = game(&[
+            ("data/ttdb/graphics/._ttdb_graphics.ttpf", &appledouble),
+            ("data/ttdb/graphics/._UPPER.TTPF", &appledouble),
+            ("data/ttdb/graphics/ttdb_graphics.ttpf", &built.file),
+            ("data/ttdb/graphics/ttdb._mid.ttpf", &built.file),
+        ]);
+        let found: Vec<String> = archives(tmp.path(), None)
+            .unwrap()
+            .into_iter()
+            .map(|(_, rel)| rel)
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "data/ttdb/graphics/ttdb._mid.ttpf",
+                "data/ttdb/graphics/ttdb_graphics.ttpf",
+            ]
+        );
+
+        let out = tmp.path().join("o");
+        let summary = run(tmp.path(), &out, &Options::default(), &builtin()).unwrap();
+        assert_eq!((summary.archives, summary.baked), (2, 2));
+        assert!(out.join("data/ttdb/graphics/ttdb_graphics.txp").is_file());
+        assert!(out.join("data/ttdb/graphics/ttdb._mid.txp").is_file());
+        assert!(!out.join("data/ttdb/graphics/._ttdb_graphics.txp").exists());
+        assert!(!out.join("data/ttdb/graphics/._UPPER.txp").exists());
+
+        let only_sidecar = game(&[("data/ttdb/graphics/._ttdb_graphics.ttpf", &appledouble)]);
+        assert!(archives(only_sidecar.path(), None).unwrap().is_empty());
     }
 }

@@ -249,9 +249,17 @@ pub(crate) fn modified_ns(meta: &fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
+/// Skip macOS AppleDouble (`._*`) sidecar files when matching extensions.
+fn is_apple_double(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"._"))
+}
+
 pub(crate) fn has_extension(path: &Path, extension: &str) -> bool {
-    path.extension()
-        .is_some_and(|found| found.eq_ignore_ascii_case(extension))
+    !is_apple_double(path)
+        && path
+            .extension()
+            .is_some_and(|found| found.eq_ignore_ascii_case(extension))
 }
 
 pub(crate) fn files_under(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
