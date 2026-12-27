@@ -2,7 +2,11 @@
 //! On 6-channel Windows 5.1 endpoints configured as Back L/R (`dwChannelMask == 0x3F`,
 //! no Side speakers), Windows Sonic/Spatial Audio discards `AudioObjectType_SideLeft` (0x20)
 //! and `AudioObjectType_SideRight` (0x40) unless relabeled to `BackLeft` (0x80) / `BackRight` (0x100).
-//! Stereo, 5.1-side (0x60F), 7.1 (0x63F), and Atmos/Spatial endpoints are left untouched.
+//! Stereo, 5.1-side (0x60F), 7.1 (0x63F), and Atmos/Spatial endpoints are left untouched by that remap.
+//! Separately, virtual surround users can opt into a 7.1.4 stereo fold-down.
+
+#[path = "downmix.rs"]
+mod downmix;
 
 use std::cell::{Cell, RefCell};
 use std::mem::{ManuallyDrop, offset_of};
@@ -179,6 +183,7 @@ impl RecentFlags {
 static ENDPOINT_RATE: Mutex<RecentRates> = RecentRates::new();
 static ENDPOINT_IS_51_BACK: Mutex<RecentFlags> = RecentFlags::new();
 static STREAM_RATE: Mutex<RecentRates> = RecentRates::new();
+static DOWNMIX_STREAMS: Mutex<RecentFlags> = RecentFlags::new();
 static RELABELED_STREAMS: Mutex<RecentFlags> = RecentFlags::new();
 
 pub(super) fn install(device: Obj) -> bool {
@@ -286,7 +291,8 @@ struct Format {
     channels: u16,
     bits: u16,
     tag: u16,
-    static_objects: u32,
+    static_mask: u32,
+    block_align: u16,
     min_dynamic: u32,
     max_dynamic: u32,
 }
@@ -316,7 +322,8 @@ unsafe fn stream_format(params: *const PROPVARIANT) -> Option<Format> {
             channels: wave.nChannels,
             bits: wave.wBitsPerSample,
             tag: wave.wFormatTag,
-            static_objects: ((*activation).StaticObjectTypeMask.0 as u32).count_ones(),
+            static_mask: (*activation).StaticObjectTypeMask.0 as u32,
+            block_align: wave.nBlockAlign,
             min_dynamic: (*activation).MinDynamicObjectCount,
             max_dynamic: (*activation).MaxDynamicObjectCount,
         })
@@ -429,13 +436,20 @@ unsafe extern "system" fn activate_stream(
             let end_hooked = STREAM_END.install(table(*out), END, end as End as usize);
             let observed =
                 end_hooked && STREAM_BEGIN.install(table(*out), BEGIN, begin as Begin as usize);
-            let need_object_hook = relabeled || (observed && pcm_enabled());
+            let downmix = observed && downmix::enabled() && downmix::supported(&format);
+            let need_object_hook = relabeled || downmix || (observed && pcm_enabled());
             let object_hooked = need_object_hook
                 && STREAM_OBJECT.install(
                     table(*out),
                     ACTIVATE_OBJECT,
                     activate_object as ActivateObject as usize,
                 );
+            if downmix::enabled() {
+                DOWNMIX_STREAMS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .set(*out, downmix && object_hooked);
+            }
             if relabeled && !object_hooked {
                 tracing::warn!("audio spatial stream: 5.1 Side->Back ActivateSpatialAudioObject hook unavailable");
             }
@@ -446,7 +460,8 @@ unsafe extern "system" fn activate_stream(
                 channels = format.channels,
                 bits = format.bits,
                 format_tag = format.tag,
-                static_objects = format.static_objects,
+                static_objects = format.static_mask.count_ones(),
+                stereo_downmix = downmix && object_hooked,
                 min_dynamic = format.min_dynamic,
                 max_dynamic = format.max_dynamic,
                 endpoint_is_51_back,
@@ -475,12 +490,12 @@ unsafe extern "system" fn activate_object(this: Obj, kind: i32, out: *mut Obj) -
         let effective_kind = remap_object_kind_for_51_back(kind, relabeled);
         let hr = original(this, effective_kind, out);
         if hr >= 0
-            && pcm_enabled()
+            && (pcm_enabled() || downmix::enabled())
             && !out.is_null()
             && !(*out).is_null()
             && !OBJECT_BUFFER.install(table(*out), GET_BUFFER, get_buffer as GetBuffer as usize)
         {
-            tracing::warn!("audio spatial object: PCM diagnostic hook unavailable");
+            tracing::warn!("audio spatial object: PCM buffer hook unavailable");
         }
         hr
     }
@@ -488,7 +503,7 @@ unsafe extern "system" fn activate_object(this: Obj, kind: i32, out: *mut Obj) -
 
 struct ObjectBuffer {
     object: Obj,
-    data: *const u8,
+    data: *mut u8,
     len: usize,
 }
 
@@ -502,7 +517,24 @@ impl Drop for ObjectBuffer {
 const MAX_OBJECTS: usize = 64;
 const MAX_OBJECT_BYTES: usize = 16 * 1024;
 
+impl ObjectBuffer {
+    fn kind(&self) -> u32 {
+        let mut kind = windows::Win32::Media::Audio::AudioObjectType(0);
+        // SAFETY: the retained object implements ISpatialAudioObjectBase.
+        // A failed query yields an invalid type, rejecting the entire update.
+        unsafe {
+            let vt = table(self.object).cast::<ISpatialAudioObjectBase_Vtbl>();
+            if ((*vt).GetAudioObjectType)(self.object, &mut kind).is_err() {
+                return 0;
+            }
+        }
+        kind.0 as u32
+    }
+}
+
 struct PcmUpdate {
+    downmix: bool,
+    frames: u32,
     stream: Obj,
     buffers: [Option<ObjectBuffer>; MAX_OBJECTS],
     incomplete: bool,
@@ -600,8 +632,15 @@ unsafe extern "system" fn begin(this: Obj, available: *mut u32, frames: *mut u32
     if frames == 0 {
         telemetry::SPATIAL_ZERO_FRAMES.hit();
     }
-    if pcm_enabled() {
+    // Never wait on activation from the audio callback. Contention skips this block.
+    let downmix = downmix::enabled()
+        && DOWNMIX_STREAMS
+            .try_lock()
+            .is_ok_and(|streams| streams.get(this));
+    if pcm_enabled() || downmix {
         let next = PcmUpdate {
+            downmix,
+            frames,
             stream: this,
             buffers: [const { None }; MAX_OBJECTS],
             incomplete: false,
@@ -640,7 +679,7 @@ unsafe extern "system" fn begin(this: Obj, available: *mut u32, frames: *mut u32
 }
 
 unsafe extern "system" fn end(this: Obj) -> i32 {
-    let pcm = if pcm_enabled() {
+    let pcm = if pcm_enabled() || downmix::enabled() {
         PCM_UPDATE.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot.as_ref().is_some_and(|cycle| cycle.stream == this) {
@@ -652,11 +691,10 @@ unsafe extern "system" fn end(this: Obj) -> i32 {
     } else {
         None
     };
-    // GetBuffer's pointer is valid only until End. Sample only completed
-    // application writes in this opt-in diagnostic, before calling End.
+    // Preserve diagnostics on the original samples before any optional fold-down.
     let zero = pcm
         .as_ref()
-        .filter(|update| !update.incomplete && update.buffers[0].is_some())
+        .filter(|update| pcm_enabled() && !update.incomplete && update.buffers[0].is_some())
         .map(|update| {
             update.buffers.iter().flatten().all(|buffer| {
                 // SAFETY: this is the active pass, and GetBuffer supplied this
@@ -666,6 +704,16 @@ unsafe extern "system" fn end(this: Obj) -> i32 {
                     .all(|&byte| byte == 0)
             })
         });
+    if let Some(update) = pcm.as_ref().filter(|u| u.downmix && !u.incomplete) {
+        let buffers = update
+            .buffers
+            .iter()
+            .flatten()
+            .map(|b| (b.kind(), b.data, b.len));
+        // SAFETY: the matching update owns retained objects until End. The title
+        // has completed its writes and GetBuffer pointers are still writable.
+        unsafe { downmix::fold(update.frames, buffers) };
+    }
     // SAFETY: this hook is installed only on the base render stream end slot.
     let hr = unsafe {
         let Some(address) = STREAM_END.original(table(this)) else {
