@@ -4870,14 +4870,40 @@ pub(crate) fn own_compaction() -> bool {
         return own_compaction_without_dedicated_memory(&ON, raw.as_deref());
     }
     *ON.get_or_init(|| {
-        let on = switch_or(raw.as_deref(), own_compaction_default(vendor_id == Some(AMD_VENDOR_ID)));
+        // Not `host_facts`: that caches its answer, and this can run before the host is up.
+        let (wine, nvidia) = (
+            crate::host::on_wine(),
+            crate::host::host_if_initialized().is_some_and(|h| h.is_discrete_nvidia()),
+        );
+        let on = switch_or(raw.as_deref(), own_compaction_default(vendor_id == Some(AMD_VENDOR_ID), wine, nvidia));
         tracing::info!(
             on,
             amd = vendor_id == Some(AMD_VENDOR_ID),
+            nvidia_wine = wine && nvidia,
             "host ray tracing: static BLAS compaction (LARP_RT_OWN_COMPACTION)"
         );
         on
     })
+}
+
+/// Whether static bottom levels are compacted by us when `LARP_RT_OWN_COMPACTION` is unset:
+/// not on AMD, and not on NVIDIA under Wine. VODKA compacts prebuilt structures only on native
+/// NVIDIA (never under Wine) and, since 0.9.0, not on RTX 50 either: the copies caused device
+/// loss there (skuza-oss/vodka #4149, #4322); on Linux an RTX 5070 hung with Xid 109 CTX
+/// SWITCH TIMEOUT after 23 minutes with this on (256,000 compactions).
+/// Also off while a GPU capture tool is loaded (upstream 0.9.0).
+fn own_compaction_default(amd: bool, wine: bool, nvidia: bool) -> bool {
+    !amd && !(wine && nvidia) && !crate::pix::gpu_capturer_loaded()
+}
+
+#[cfg(test)]
+#[test]
+fn own_compaction_is_off_by_default_on_amd_and_on_nvidia_under_wine() {
+    assert!(!own_compaction_default(true, false, false));
+    assert!(!own_compaction_default(true, true, false));
+    assert!(!own_compaction_default(false, true, true));
+    assert!(own_compaction_default(false, false, true));
+    assert!(own_compaction_default(false, true, false));
 }
 
 #[cold]
@@ -4886,11 +4912,9 @@ fn own_compaction_without_dedicated_memory(on: &OnceLock<bool>, raw: Option<&str
     let Some(host) = crate::host::host_if_initialized() else {
         return switch_or(raw, false);
     };
-    *on.get_or_init(|| switch_or(raw, own_compaction_default(host.is_amd())))
-}
-
-fn own_compaction_default(amd: bool) -> bool {
-    !amd && !crate::pix::gpu_capturer_loaded()
+    *on.get_or_init(|| {
+        switch_or(raw, own_compaction_default(host.is_amd(), crate::host::on_wine(), host.is_discrete_nvidia()))
+    })
 }
 
 fn parse_switch_word(raw: Option<&str>) -> Option<bool> {
@@ -7749,7 +7773,11 @@ fn plan_job_builds(l: &HostList, jobs: &mut [Job], plan: BuildPlanning<'_>) {
                 flags |= 0x20;
             }
         }
-        let inputs = host_inputs_with(job.top, flags, job.count, &job.geometries, instance_descs, allow_ptlas_inputs);
+        // The driver's flags for this build: an update of a structure kept whole loses
+        // ALLOW_COMPACTION ([`update_driver_flags`]); the map keeps the title's flags.
+        let driver_flags = update_driver_flags(flags, flags & 0x20 != 0 && keeps_whole(flags & ALLOW_UPDATE != 0));
+        let inputs =
+            host_inputs_with(job.top, driver_flags, job.count, &job.geometries, instance_descs, allow_ptlas_inputs);
         let updating = flags & 0x20 != 0;
         // An update leaves its structure as compactable as it was: a compacted one is not
         // compacted again ([`copied`]).
@@ -8741,6 +8769,42 @@ impl AsClone {
 }
 
 /// [`kept_whole`] on this host; said once.
+/// The flags an update (`PERFORM_UPDATE`) of a structure kept whole ([`kept_whole`]: NVIDIA
+/// under Wine) is given to the driver with: without `ALLOW_COMPACTION`. NVIDIA can hang (Xid
+/// 109) on that flag during an update (skuza-oss/vodka `resolved_build_flags`, the same rule
+/// for every NVIDIA card there). Such a structure is never compacted and its compacted size is
+/// written by the CPU ([`sized_here`]), so no post-build query reads the flag. The map, the
+/// update's compatibility and the title's answers keep the title's flags.
+/// `LARP_RT_UPDATE_COMPACTION_FLAG=1` passes the flag as the title gave it.
+fn update_driver_flags(flags: u32, whole_update: bool) -> u32 {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    let keep = *KEEP.get_or_init(|| {
+        let keep = std::env::var("LARP_RT_UPDATE_COMPACTION_FLAG").is_ok_and(|v| v.trim() == "1");
+        if !keep {
+            tracing::info!(
+                "host ray tracing: NVIDIA under Wine, updates are given to the driver without ALLOW_COMPACTION \
+                 (LARP_RT_UPDATE_COMPACTION_FLAG=1 keeps it)"
+            );
+        }
+        keep
+    });
+    update_driver_flags_with(flags, whole_update, keep)
+}
+
+fn update_driver_flags_with(flags: u32, whole_update: bool, keep: bool) -> u32 {
+    if whole_update && !keep { flags & !ALLOW_COMPACTION } else { flags }
+}
+
+#[cfg(test)]
+#[test]
+fn whole_updates_reach_the_driver_without_the_compaction_flag() {
+    let update = ALLOW_UPDATE | ALLOW_COMPACTION | 0x20;
+    assert_eq!(update_driver_flags_with(update, true, false), ALLOW_UPDATE | 0x20);
+    assert_eq!(update_driver_flags_with(update, true, true), update);
+    assert_eq!(update_driver_flags_with(update, false, false), update);
+    assert_eq!(update_driver_flags_with(ALLOW_UPDATE | 0x20, true, false), ALLOW_UPDATE | 0x20);
+}
+
 fn keeps_whole(updatable: bool) -> bool {
     let HostFacts { wine, nvidia } = host_facts();
     let whole = kept_whole(updatable, wine, nvidia);
