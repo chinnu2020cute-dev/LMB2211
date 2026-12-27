@@ -7,6 +7,7 @@ fn main() {
         return;
     }
     println!("cargo:rerun-if-env-changed=DXC");
+    println!("cargo:rustc-check-cfg=cfg(pt_filtered_contact)");
     let fixtures: [(&str, &[&str]); 2] = [("mesh_record", &["ms", "ps"]), ("mesh_inline_cbv", &["ms", "ps", "cs"])];
     for (name, _) in fixtures {
         println!("cargo:rerun-if-changed=tests/fixtures/mesh_multidraw/{name}.hlsl");
@@ -22,6 +23,20 @@ fn main() {
             assert!(status.success(), "mesh parity fixture failed to compile");
         }
         println!("cargo:rustc-cfg=mesh_record_fixture");
+
+        // Optional variant only. Keep the shipped DXIL for builds without DXC.
+        let contact = "src/pt/shaders/pt_contact_ao.hlsl";
+        println!("cargo:rerun-if-changed={contact}");
+        println!("cargo:rerun-if-changed=src/pt/shaders/pt_common.hlsli");
+        let status = std::process::Command::new(&dxc)
+            .args(["-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3"])
+            .args(["-Qstrip_reflect", "-Qstrip_debug", "-WX", "-DPT_AO_FILTERED", "-Fo"])
+            .arg(dir.join("pt_contact_filtered.dxil"))
+            .arg(contact)
+            .status()
+            .expect("compile filtered PT contacts");
+        assert!(status.success(), "filtered PT contact shader failed to compile");
+        println!("cargo:rustc-cfg=pt_filtered_contact");
     }
     println!("cargo:rustc-check-cfg=cfg(mesh_record_fixture)");
     println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKVersion,DATA");
