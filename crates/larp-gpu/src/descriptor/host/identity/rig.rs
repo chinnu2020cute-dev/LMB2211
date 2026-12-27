@@ -109,6 +109,10 @@ pub(crate) fn in_child_with(test: &str, flags: &[(&str, &str)]) -> Option<String
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env(CHILD, "1")
+        // Some assertions inspect INFO events. Use the project's default
+        // filter unless a test explicitly sets one in flags below.
+        .env_remove("LARP_LOG")
+        .env_remove("RUST_LOG")
         .env("LARP_PC_BINDLESS", "identity")
         .env("LARP_PC_DYNSLOTS", "0")
         .env("LARP_PC_NATIVE_EMIT", "0")
@@ -124,6 +128,22 @@ pub(crate) fn in_child_with(test: &str, flags: &[(&str, &str)]) -> Option<String
     let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success() && text.contains("1 passed;"), "{text}");
     Some(text)
+}
+
+// The placed-view tests read the INFO diagnostic from the child. Check the
+// same target without requiring a D3D12 device or Shader Model 6.6.
+#[test]
+fn material_verification_is_visible_in_the_child() {
+    const TEST: &str = concat!(module_path!(), "::material_verification_is_visible_in_the_child");
+    // Reproduce a quiet caller even on machines with no logging overrides.
+    crate::perf_flags::assert_in_flag_child(TEST, &[("LARP_LOG", "off"), ("RUST_LOG", "warn")], || {
+        let name = TEST.split_once("::").unwrap().1;
+        if in_child(name).is_some() {
+            return;
+        }
+        larp_core::logging::init();
+        assert!(tracing::enabled!(target: "larp_gpu::draw::pc_pass::verify", tracing::Level::INFO));
+    });
 }
 
 pub(crate) fn unblocked_by<G, R>(hold: impl FnOnce() -> G + Send, run: impl FnOnce() -> R) -> R {
