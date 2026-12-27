@@ -138,13 +138,13 @@ fn last_error() -> HRESULT {
 /// title takes photo mode's photos this way. One is taken at a time: while an earlier one is
 /// still to be saved this fails with [`PHOTO_BUSY`] and takes nothing, so
 /// the title is never told of a photo that is not saved. The result (`XAppCaptureTakeScreenshotResult`: the
-/// local id, 250 chars, then at 252 the formats it is in) names it, in SDR.
+/// local id, 250 bytes, then the formats it is in, 16 bits: 252 in all) names it, in SDR.
 extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut c_void) -> HRESULT {
     use std::sync::atomic::{AtomicU32, Ordering};
     static TAKEN: AtomicU32 = AtomicU32::new(0);
     const LOCAL_ID_MAX: usize = 250;
-    const FORMATS: usize = 252;
-    const SDR: u32 = 1;
+    const FORMATS: usize = LOCAL_ID_MAX;
+    const SDR: u16 = 1;
     if !larp_gpu::hdrshot::photo() {
         tracing::warn!("screenshot: not taken, an earlier one is still being saved");
         return PHOTO_BUSY;
@@ -157,7 +157,7 @@ extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut c
         unsafe {
             let out = result.cast::<u8>();
             out.copy_from_nonoverlapping(id.as_ptr(), id.len().min(LOCAL_ID_MAX));
-            out.add(FORMATS).cast::<u32>().write_unaligned(SDR);
+            out.add(FORMATS).cast::<u16>().write_unaligned(SDR);
         }
     }
     tracing::info!(n, "screenshot: taken, saved as a photo");
@@ -193,3 +193,19 @@ static CAPTURE_VTABLE: Methods<6> = Methods([
     missing::<4> as *const (),    // 0x20 diagnostic clip
     take_screenshot as *const (), // 0x28
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_photos_result_stays_within_the_titles_252_bytes() {
+        const GUARD: u8 = 0xA5;
+        let mut out = [GUARD; 252 + 16];
+        assert_eq!(take_screenshot(std::ptr::null(), std::ptr::null(), out.as_mut_ptr().cast()), S_OK);
+        assert_eq!(out[252..], [GUARD; 16], "written past the end of the title's structure");
+        let id = std::ffi::CStr::from_bytes_until_nul(&out[..250]).expect("the local id ends within its 250 bytes");
+        assert!(!id.is_empty());
+        assert_eq!(out[250..252], 1u16.to_le_bytes(), "SDR");
+    }
+}
