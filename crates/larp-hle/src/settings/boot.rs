@@ -366,14 +366,21 @@ fn nvidia_arch() -> NvidiaArch {
     }
 }
 
-/// The `bin/dlssnr` folder holding the model of `build` (`fp8` or `fp16`).
+/// The `bin/dlssnr` folder holding the model of `build` (`fp8` or `fp16`),
+/// supporting both classic `<root>/bin/larp.exe` (`<exe_dir>/dlssnr`) and
+/// native v0.9+ `<root>/larp.exe` (`<exe_dir>/bin/dlssnr`).
 pub fn nr_model_dir(exe_dir: &Path, build: &str) -> Option<PathBuf> {
-    let root = exe_dir.join("dlssnr");
     let folders: &[&str] = if build == "fp16" { &["fp16", "standard"] } else { &[build] };
-    folders
-        .iter()
-        .map(|folder| root.join(folder))
-        .find(|dir| dir.join(NR_DLL).is_file())
+    for root in [exe_dir.join("dlssnr"), exe_dir.join("bin").join("dlssnr")] {
+        if let Some(found) = folders
+            .iter()
+            .map(|folder| root.join(folder))
+            .find(|dir| dir.join(NR_DLL).is_file())
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// Environment the startup applies so the runtime starts with what the pipeline resolved: the
@@ -724,6 +731,26 @@ mod tests {
         let named = pipeline_env(&effective, &dir, Some(Path::new("elsewhere")));
         assert!(named.iter().all(|(name, _)| *name != "LARP_DLSS_NR_DIR"), "{named:?}");
         assert!(named.contains(&("LARP_DLSS_NR_BUILD", "fp16".to_owned())), "{named:?}");
+    }
+
+    #[test]
+    fn nr_model_dir_finds_native_bin_dlssnr_and_prefers_direct_when_both_exist() {
+        let root = temp_dir("nr-native-bin");
+        let bin_fp8 = root.join("bin").join("dlssnr").join("fp8");
+        std::fs::create_dir_all(&bin_fp8).expect("bin fp8");
+        std::fs::write(bin_fp8.join("nvngx_dlssnr.dll"), b"").expect("dll");
+        assert_eq!(nr_model_dir(&root, "fp8"), Some(bin_fp8.clone()));
+
+        let bin_std = root.join("bin").join("dlssnr").join("standard");
+        std::fs::create_dir_all(&bin_std).expect("bin std");
+        std::fs::write(bin_std.join("nvngx_dlssnr.dll"), b"").expect("dll");
+        assert_eq!(nr_model_dir(&root, "fp16"), Some(bin_std));
+
+        // Direct `<exe_dir>/dlssnr/fp8` takes precedence over `<exe_dir>/bin/dlssnr/fp8`.
+        let direct_fp8 = root.join("dlssnr").join("fp8");
+        std::fs::create_dir_all(&direct_fp8).expect("direct fp8");
+        std::fs::write(direct_fp8.join("nvngx_dlssnr.dll"), b"").expect("dll");
+        assert_eq!(nr_model_dir(&root, "fp8"), Some(direct_fp8));
     }
 
     fn env_of(effective: &EffectivePipeline) -> Vec<(&'static str, String)> {

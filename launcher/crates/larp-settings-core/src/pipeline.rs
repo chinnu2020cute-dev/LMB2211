@@ -514,9 +514,12 @@ pub fn probe_install_dlls_with_overrides(
         has_sm86_fg_dll: sm86_fg_complete(&bin_dir.join("sm86"))
             || sm86_fg_complete(&bin_dir.join("bin").join("sm86")),
         has_xess_fg_dll: resolve_xess_dir(bin_dir, xess_override_dir, &XESS_FG_DLLS).is_some(),
-        has_dlss5_fp8: exists(&["dlssnr", "fp8", "nvngx_dlssnr.dll"]),
+        has_dlss5_fp8: exists(&["dlssnr", "fp8", "nvngx_dlssnr.dll"])
+            || exists(&["bin", "dlssnr", "fp8", "nvngx_dlssnr.dll"]),
         has_dlss5_fp16_or_standard: exists(&["dlssnr", "fp16", "nvngx_dlssnr.dll"])
-            || exists(&["dlssnr", "standard", "nvngx_dlssnr.dll"]),
+            || exists(&["dlssnr", "standard", "nvngx_dlssnr.dll"])
+            || exists(&["bin", "dlssnr", "fp16", "nvngx_dlssnr.dll"])
+            || exists(&["bin", "dlssnr", "standard", "nvngx_dlssnr.dll"]),
         has_external_dlss5_override_dir: nr_override,
     }
 }
@@ -1442,6 +1445,29 @@ mod tests {
         let caps = caps_from_facts(&facts);
         assert!(caps.has_dlss5_fp16);
         assert!(caps.has_dlss5_fp8);
+    }
+
+    #[test]
+    fn probe_install_dlls_finds_dlss5_models_under_native_bin_dlssnr() {
+        let root = std::env::temp_dir().join(format!(
+            "larp-settings-core-dlssnr-native-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let fp8 = root.join("bin").join("dlssnr").join("fp8");
+        std::fs::create_dir_all(&fp8).unwrap();
+        std::fs::write(fp8.join("nvngx_dlssnr.dll"), b"stub").unwrap();
+        let probe = probe_install_dlls(&root, None, None);
+        assert!(probe.has_dlss5_fp8, "native <root>/bin/dlssnr/fp8 must be detected");
+        assert!(!probe.has_dlss5_fp16_or_standard);
+
+        let fp16 = root.join("bin").join("dlssnr").join("fp16");
+        std::fs::create_dir_all(&fp16).unwrap();
+        std::fs::write(fp16.join("nvngx_dlssnr.dll"), b"stub").unwrap();
+        let probe = probe_install_dlls(&root, None, None);
+        assert!(probe.has_dlss5_fp8);
+        assert!(probe.has_dlss5_fp16_or_standard, "native <root>/bin/dlssnr/fp16 must be detected");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
