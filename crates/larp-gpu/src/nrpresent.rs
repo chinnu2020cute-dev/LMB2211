@@ -320,12 +320,33 @@ fn make_texture(host: &Host, [width, height]: [u32; 2], format: DXGI_FORMAT) -> 
     }
 }
 
+fn scale_percent() -> u32 {
+    static PCT: OnceLock<u32> = OnceLock::new();
+    *PCT.get_or_init(|| {
+        std::env::var("LARP_DLSS_NR_SCALE")
+            .ok()
+            .and_then(|v| v.trim().trim_end_matches('%').parse::<u32>().ok())
+            .unwrap_or(100)
+            .clamp(25, 100)
+    })
+}
+
+fn work_size(size: [u32; 2]) -> [u32; 2] {
+    let pct = scale_percent();
+    if pct >= 100 {
+        return size;
+    }
+    let scale = |v: u32| ((u64::from(v) * u64::from(pct) / 100) as u32 & !1).max(64).min(v);
+    [scale(size[0]), scale(size[1])]
+}
+
 struct Textures {
     proxy: ID3D12Resource,
     model: ID3D12Resource,
     resolved: Arc<HostTexture>,
     resolved_raw: ID3D12Resource,
     size: [u32; 2],
+    work: [u32; 2],
     format: DXGI_FORMAT,
     hdr: bool,
     srgb: bool,
@@ -336,13 +357,13 @@ struct FeatureSlot { feature: crate::nr::Feature, style: u32, preset: u32 }
 static FEATURE: Mutex<Option<FeatureSlot>> = Mutex::new(None);
 static LAST_TUNING: Mutex<Option<crate::nr::PresentTuning>> = Mutex::new(None);
 
-fn textures_for(host: &Host, slot: usize, size: [u32; 2], format: DXGI_FORMAT, kind: Picture) -> Option<(ID3D12Resource, ID3D12Resource, Arc<HostTexture>, ID3D12Resource)> {
+fn textures_for(host: &Host, slot: usize, size: [u32; 2], work: [u32; 2], format: DXGI_FORMAT, kind: Picture) -> Option<(ID3D12Resource, ID3D12Resource, Arc<HostTexture>, ID3D12Resource)> {
     let mut rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
     if rings.len() < RING {
         rings.resize_with(RING, || None);
     }
     let reuse = rings[slot].as_ref().is_some_and(|t| {
-        t.size == size && t.format == format && t.hdr == kind.hdr && t.srgb == kind.srgb_view
+        t.size == size && t.work == work && t.format == format && t.hdr == kind.hdr && t.srgb == kind.srgb_view
     });
     if !reuse {
         if let Some(old) = rings[slot].take() {
@@ -351,8 +372,8 @@ fn textures_for(host: &Host, slot: usize, size: [u32; 2], format: DXGI_FORMAT, k
             crate::host::retire(old.resolved_raw);
             crate::host::retire(old.resolved);
         }
-        let proxy = make_texture(host, size, PROXY_FORMAT)?;
-        let model = make_texture(host, size, PROXY_FORMAT)?;
+        let proxy = make_texture(host, work, PROXY_FORMAT)?;
+        let model = make_texture(host, work, PROXY_FORMAT)?;
         let resolved_raw = make_texture(host, size, kind.store)?;
         let resolved = Arc::new(HostTexture::own(
             resolved_raw.clone(),
@@ -364,6 +385,7 @@ fn textures_for(host: &Host, slot: usize, size: [u32; 2], format: DXGI_FORMAT, k
             resolved,
             resolved_raw,
             size,
+            work,
             format,
             hdr: kind.hdr,
             srgb: kind.srgb_view,
@@ -438,16 +460,17 @@ pub(crate) fn present(
     }
     let pass = pass(&host.device)?;
     let slot = slot_hint % RING;
-    let (proxy, model, resolved, resolved_raw) = textures_for(host, slot, size, format, kind)?;
+    let work = work_size(size);
+    let (proxy, model, resolved, resolved_raw) = textures_for(host, slot, size, work, format, kind)?;
 
     let mut feat_guard = FEATURE.lock().unwrap_or_else(|e| e.into_inner());
     let remake = feat_guard.as_ref().is_none_or(|f| {
-        f.feature.output != size || f.style != tuning.style || f.preset != tuning.preset
+        f.feature.output != work || f.style != tuning.style || f.preset != tuning.preset
     });
     if remake {
         let made = {
             let _held = crate::dlss::lock();
-            crate::nr::make_present_feature(ngx, list.list.as_raw(), size)
+            crate::nr::make_present_feature(ngx, list.list.as_raw(), work)
         };
         let Some(made) = made else {
             OFF.store(true, Relaxed);
@@ -470,7 +493,7 @@ pub(crate) fn present(
             *last = Some(tuning);
         }
     }
-    set_common(&map, &tuning, &inputs, size, inputs.reset || first || tuning_changed);
+    set_common(&map, &tuning, &inputs, work, inputs.reset || first || tuning_changed);
 
     let [proxy_uav, proxy_common] = around_uav(&proxy);
     let [proxy_read, proxy_restore] = around(&proxy, FIRST, LAYOUT_COMMON, ACCESS_SHADER_RESOURCE);
@@ -484,9 +507,9 @@ pub(crate) fn present(
         mode: 0,
         hdr: u32::from(kind.hdr),
         src_srgb: u32::from(kind.srgb_view),
-        same_size: 1,
+        same_size: u32::from(work == size),
         src: size,
-        work: size,
+        work,
         white,
         max_ratio: MAX_RATIO,
         pad: [0.0; 2],
@@ -502,7 +525,7 @@ pub(crate) fn present(
             [Some((&shown.texture, kind.view)), None, None],
             (&proxy, PROXY_FORMAT),
             &base,
-            size,
+            work,
         );
     }
     record_textures(&list.list, &[proxy_common, proxy_read, model_uav]);
@@ -540,6 +563,7 @@ pub(crate) fn present(
         if n == 0 {
             tracing::info!(
                 picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
+                work = format_args!("{}x{} ({}%)", work[0], work[1], scale_percent()),
                 hdr10 = kind.hdr,
                 depth = format_args!("{}x{}", inputs.render[0], inputs.render[1]),
                 mvec = format_args!("{}x{}", inputs.vectors_size[0], inputs.vectors_size[1]),
