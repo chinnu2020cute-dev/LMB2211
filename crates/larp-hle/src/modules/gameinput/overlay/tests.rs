@@ -229,11 +229,28 @@ fn the_controls_toggle_turns_the_chord_on_and_off_live() {
 }
 
 #[test]
-fn start_held_while_the_chord_is_turned_off_is_released_and_never_sticks() {
+fn a_fresh_start_in_the_open_sheet_blocks_tab_changes_only_until_release() {
     let mut g = Game::new(GamePauseState::Playing, true);
     g.poll(1.0, 0, &[0x79]);
     g.poll(1.05, 0, &[]);
+    assert!(g.open());
+    let tab = g.rig.shell.tab();
     assert_eq!(g.game_buttons(1.1, MENU), 0, "Start pressed into the open sheet is the overlay's");
+    assert_eq!(g.game_buttons(1.3, MENU | RIGHT_SHOULDER), 0);
+    assert_eq!(g.rig.shell.tab(), tab, "RB cannot change tabs while peeking");
+    assert_eq!(g.game_buttons(1.4, 0), 0);
+    g.tap(1.5, 0, RIGHT_SHOULDER);
+    assert_ne!(g.rig.shell.tab(), tab, "RB changes tabs again after Start is released");
+}
+
+#[test]
+fn start_held_while_the_chord_is_turned_off_is_released_and_never_sticks() {
+    let mut g = Game::new(GamePauseState::Playing, true);
+    // A fresh Start press in an open sheet peeks at the game and blocks navigation.
+    // Open with the chord, then keep Start down while turning the chord off.
+    assert_eq!(g.game_buttons(1.0, MENU | VIEW), 0);
+    assert!(g.open());
+    assert_eq!(g.game_buttons(1.1, MENU), 0);
     let t = g.flip_pad_chord(1.2, MENU);
     assert!(!g.chord_on());
     let t = g.tap(t, MENU, B);
