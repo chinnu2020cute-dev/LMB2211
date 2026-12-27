@@ -34,17 +34,21 @@ fn contract_nyquist_mip_bias_holds_dlss_scales_at_the_floor_and_dlaa_at_zero() {
 #[test]
 fn contract_auto_mip_bias_follows_the_nvidia_guide_for_sr_and_rr_and_honors_explicit_curves() {
     for rr in [false, true] {
-        for (w, guide, nyquist) in [
-            (3840, 0.0, 0.0),
-            (2560, -1.535, -0.585),
-            (1920, -1.95, -1.0),
-            (1280, -2.535, -1.0),
+        for (w, guide, soft, nyquist) in [
+            (3840, 0.0, 0.0, 0.0),
+            // DLSS SR's opt-in curve reaches Nyquist at 75% scale.
+            (2880, -1.365, -0.415, -0.415),
+            (2720, -1.4475, -0.805, -0.4975),
+            (2560, -1.535, -1.150, -0.585),
+            (1920, -1.95, -1.475, -1.0),
+            (1280, -2.535, -1.7675, -1.0),
         ] {
             for (env, want) in [
                 (None, guide),
                 (Some(""), guide),
                 (Some("auto"), guide),
                 (Some("nvidia"), guide),
+                (Some("nvidia-soft"), if rr { guide } else { soft }),
                 (Some("nyquist"), nyquist),
                 (Some("soft"), nyquist),
             ] {
