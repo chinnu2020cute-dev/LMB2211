@@ -826,9 +826,10 @@ pub(crate) struct State {
     byte_views: ByteViewsCache,
     /// Per-list cache of single-table stage `Source::Own` scratch placements for
     /// standing tables whose stage strips shifts or must materialize byte views,
-    /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
+    /// keyed by `(built_chunk, built_offset, table_plan_ptr, viewed_records_hash)`
+    /// -> `(chunk, offset, len)`.
     own_cache_list: u64,
-    own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
+    own_table_cache: crate::host::FastMap<OwnTableCacheKey, (usize, u64, usize)>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     transient_tables: Option<Box<TransientTables>>,
@@ -2983,6 +2984,44 @@ fn should_strip_packed_shifts(packed_shifts: bool, words: &[u32]) -> bool {
 /// Stripping shift bits depends only on the immutable source placement.
 fn cache_derived_table(strip_shifts: bool, byte_views: bool, promotions: &[larp_shader::emit::PromoCbv]) -> bool {
     if byte_views { promotions.is_empty() } else { strip_shifts }
+}
+
+type OwnTableCacheKey = (usize, u64, usize, u64);
+
+/// Key for [`State::own_table_cache`]: `(built_chunk, built_offset, table_plan_ptr, records_hash)`.
+///
+/// A fed-heap `bytes` entry's word names only its address in the heap view, not its length,
+/// stride, or view identity. Hashing the `viewed` entries' descriptor records ensures a table
+/// refilled in place with a different buffer view at the same address misses the cache.
+fn own_table_cache_key(
+    chunk: usize,
+    offset: u64,
+    table_plan_ptr: usize,
+    viewed: &[(u32, ResourceType)],
+    at: &[u16],
+    records: &[Option<[u64; 4]>],
+) -> Option<OwnTableCacheKey> {
+    if viewed.is_empty() {
+        return Some((chunk, offset, table_plan_ptr, 0));
+    }
+    use std::hash::Hasher;
+    let mut hash = crate::descriptor::stage::KeyHasher::default();
+    hash.write_usize(viewed.len());
+    for &(k, kind) in viewed {
+        let idx = usize::from(*at.get(k as usize)?).checked_sub(1)?;
+        let words = records.get(idx).copied().flatten()?;
+        hash.write_u32(k);
+        hash.write_u8(match kind {
+            ResourceType::Srv => 0,
+            ResourceType::Uav => 1,
+            ResourceType::Cbv => 2,
+            _ => 3,
+        });
+        for word in words {
+            hash.write_u64(word);
+        }
+    }
+    Some((chunk, offset, table_plan_ptr, hash.finish()))
 }
 
 /// The staged slots (`crate::descriptor::stage::numbered`) a draw state's
@@ -10912,7 +10951,7 @@ impl State {
         }
         let single_table_stage = plan.tables.len() == 1;
         let use_provenance = crate::perf_flags::store_provenance();
-        let mut last_own_cache_key: Option<(usize, u64, usize)> = None;
+        let mut last_own_cache_key: Option<OwnTableCacheKey> = None;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let writes = TableWrites::from_plan(table_plan, use_provenance);
@@ -11050,15 +11089,26 @@ impl State {
                 }
             };
             let strip_shifts = built.strip_shifts(inputs.packed_shifts);
-            let own_cache_key = (cache_on
+            let own_cache_key = if cache_on
                 && cfg!(not(feature = "diagnostics"))
                 && single_table_stage
                 && twins.is_empty()
                 && cache_derived_table(strip_shifts, !viewed.is_empty(), &plan.promo_cbvs)
                 && !viewed.iter().any(|&(k, kind)| writes.at(k, kind) == Some(true))
                 && picks.is_empty()
-                && reach as usize <= len)
-                .then_some((b_chunk, b_offset, table_plan_ptr));
+                && reach as usize <= len
+            {
+                own_table_cache_key(
+                    b_chunk,
+                    b_offset,
+                    table_plan_ptr,
+                    &viewed,
+                    &built.at,
+                    &built.records,
+                )
+            } else {
+                None
+            };
             if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 recycle_viewed(viewed);
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: b_chunk, offset: b_offset, gpu: b_gpu, room: b_room });
@@ -17627,6 +17677,152 @@ mod tests {
         assert_eq!(cache.get(fast_srv), None);
         assert_eq!(cache.get(other_heap), None);
         assert_eq!(cache.get(inline_cbv), None);
+    }
+
+    #[test]
+    fn own_table_cache_key_distinguishes_viewed_buffer_view_length_and_stride_at_same_address() {
+        let (chunk, offset, plan_ptr) = (0x1000usize, 64u64, 0x2000usize);
+        let addr = 0x0000_0001_0000_0000u64;
+        let rec_len64 = crate::descriptor::stage::test_bytes_record(10, 1, addr, 64);
+        let rec_len128_same_id = crate::descriptor::stage::test_bytes_record(10, 1, addr, 128);
+        let rec_len128_new_id = crate::descriptor::stage::test_bytes_record(11, 1, addr, 128);
+        // A buffer view at the same address and byte length with a different stride
+        // allocates a distinct descriptor record `(i, generation)`.
+        let rec_other_stride_i = crate::descriptor::stage::test_bytes_record(12, 1, addr, 64);
+        let rec_other_stride_gen = crate::descriptor::stage::test_bytes_record(10, 2, addr, 64);
+        let unrelated_a = crate::descriptor::stage::test_bytes_record(20, 1, addr + 0x1000, 32);
+        let unrelated_b = crate::descriptor::stage::test_bytes_record(21, 1, addr + 0x1000, 96);
+
+        let at = [1u16, 2u16];
+        let viewed = [(0u32, ResourceType::Srv)];
+        let key_base = own_table_cache_key(
+            chunk,
+            offset,
+            plan_ptr,
+            &viewed,
+            &at,
+            &[Some(rec_len64), Some(unrelated_a)],
+        )
+        .expect("valid viewed record");
+
+        // Identical viewed record (even if an unviewed slot changed) keeps the same key.
+        assert_eq!(
+            own_table_cache_key(
+                chunk,
+                offset,
+                plan_ptr,
+                &viewed,
+                &at,
+                &[Some(rec_len64), Some(unrelated_b)],
+            ),
+            Some(key_base),
+        );
+
+        // Changing length at the same address changes the cache key.
+        assert_ne!(
+            own_table_cache_key(
+                chunk,
+                offset,
+                plan_ptr,
+                &viewed,
+                &at,
+                &[Some(rec_len128_same_id), Some(unrelated_a)],
+            ),
+            Some(key_base),
+        );
+        assert_ne!(
+            own_table_cache_key(
+                chunk,
+                offset,
+                plan_ptr,
+                &viewed,
+                &at,
+                &[Some(rec_len128_new_id), Some(unrelated_a)],
+            ),
+            Some(key_base),
+        );
+
+        // Changing stride (different descriptor view id/generation at same address and length)
+        // changes the cache key.
+        assert_ne!(
+            own_table_cache_key(
+                chunk,
+                offset,
+                plan_ptr,
+                &viewed,
+                &at,
+                &[Some(rec_other_stride_i), Some(unrelated_a)],
+            ),
+            Some(key_base),
+        );
+        assert_ne!(
+            own_table_cache_key(
+                chunk,
+                offset,
+                plan_ptr,
+                &viewed,
+                &at,
+                &[Some(rec_other_stride_gen), Some(unrelated_a)],
+            ),
+            Some(key_base),
+        );
+
+        // Changing the viewed resource kind or any entry in a multi-entry viewed set
+        // also changes the cache key.
+        assert_ne!(
+            own_table_cache_key(
+                chunk,
+                offset,
+                plan_ptr,
+                &[(0u32, ResourceType::Uav)],
+                &at,
+                &[Some(rec_len64), Some(unrelated_a)],
+            ),
+            Some(key_base),
+        );
+        let both_viewed = [(0u32, ResourceType::Srv), (1u32, ResourceType::Srv)];
+        let key_both_a = own_table_cache_key(
+            chunk,
+            offset,
+            plan_ptr,
+            &both_viewed,
+            &at,
+            &[Some(rec_len64), Some(unrelated_a)],
+        );
+        let key_both_b = own_table_cache_key(
+            chunk,
+            offset,
+            plan_ptr,
+            &both_viewed,
+            &at,
+            &[Some(rec_len64), Some(unrelated_b)],
+        );
+        assert_ne!(key_both_a, key_both_b);
+    }
+
+    #[test]
+    fn own_table_cache_key_handles_empty_viewed_and_missing_records() {
+        let (chunk, offset, plan_ptr) = (0x1000usize, 64u64, 0x2000usize);
+        // Shift-stripping-only stages have no viewed byte entries and still produce a key.
+        assert_eq!(
+            own_table_cache_key(chunk, offset, plan_ptr, &[], &[], &[]),
+            Some((chunk, offset, plan_ptr, 0)),
+        );
+        // Missing `at` mapping or missing descriptor record refuses to cache.
+        let viewed = [(0u32, ResourceType::Srv)];
+        assert_eq!(own_table_cache_key(chunk, offset, plan_ptr, &viewed, &[0], &[None]), None);
+        assert_eq!(own_table_cache_key(chunk, offset, plan_ptr, &viewed, &[1], &[None]), None);
+        assert_eq!(
+            own_table_cache_key(
+                chunk,
+                offset,
+                plan_ptr,
+                &[(4u32, ResourceType::Srv)],
+                &[1],
+                &[Some([1; 4])],
+            ),
+            None,
+        );
     }
 
     #[test]
