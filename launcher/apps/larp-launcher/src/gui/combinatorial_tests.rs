@@ -919,6 +919,32 @@ fn dualsense_ps5_feel_is_a_controls_choice_that_defaults_to_auto_and_saves() -> 
     Ok(())
 }
 
+#[test]
+fn xbox_trigger_vibration_is_an_everyday_controls_toggle_that_saves() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut a = app(root)?;
+    let row = key("xbox_triggers");
+    assert_eq!(ROWS[row].section, Section::Controls);
+    assert!(matches!(ROWS[row].kind, Kind::Toggle));
+    a.goto(Page::Controls);
+    assert!(!a.show_advanced && a.items().contains(&Item::Row(row)));
+    a.settings_search = "xbo".into();
+    assert!(a.items().contains(&Item::Row(row)));
+
+    assert_eq!(a.value_label(row), "On");
+    for (token, saved) in [("off", "false"), ("on", "true")] {
+        a.set_row(row, token)?;
+        a.flush()?;
+        let value = store::load_lmb(root)?
+            .document()
+            .get("controls", "xbox_triggers")
+            .and_then(LmbValue::scalar_text);
+        assert_eq!(value.as_deref(), Some(saved));
+    }
+    Ok(())
+}
+
 fn low_commit_limit(a: &mut AppState) {
     a.hw.pagefile_mib = Some(18_432);
     a.hw.ram_mib = 16_384;

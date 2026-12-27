@@ -271,6 +271,7 @@ registry! {
         ControlPreset, "controls", "preset", "Keyboard and mouse preset", Live, UserPersonal, choices!("default", "classic", "vodka", "custom"), "default", Engine("control_preset");
         FirstPerson, "controls", "first_person", "First person", Live, UserPersonal, Kind::Bool, "off", Engine("first_person");
         PadFirstPerson, "controls", "pad_first_person", "First-person shortcut", Live, UserPersonal, choices!("square_dpad_down", "off", "stick_clicks", "steam_grip"), "off", Engine("LARP_PAD_FIRST_PERSON");
+        XboxTriggers, "controls", "xbox_triggers", "Xbox trigger vibration", Live, UserPersonal, Kind::Bool, "on", Engine("LARP_XBOX_TRIGGERS");
         DsHaptics, "controls", "ds_haptics", "DualSense haptics", Live, UserPersonal, Kind::Bool, "on", Engine("LARP_DS_HAPTICS");
         DsPs5Feel, "controls", "ds_ps5_feel", "DualSense PS5 feel", Restart, UserPersonal, choices!("auto", "on", "off"), "auto", Engine("LARP_DS_PS5_FEEL");
         DsHapticsGain, "controls", "ds_haptics_gain", "DualSense haptics gain", Live, UserPersonal, int(-12, 12, 1, "dB"), "0", Engine("LARP_HAPTICS_GAIN_DB");

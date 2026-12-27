@@ -132,6 +132,7 @@ fn common_help(source: SearchHit) -> Option<&'static str> {
         KbmEnabled => "Allow the keyboard and mouse to control the game.",
         ControlPreset => "Pick a starting layout for keyboard and mouse controls.",
         MixedInput => "Use a controller and keyboard or mouse together without switching modes.",
+        XboxTriggers => "Feel gun triggers, brakes and other trigger effects through an Xbox controller's trigger motors.",
         DsHaptics => "Feel movement and impacts through vibration on a DualSense controller.",
         PerfOverlay => {
             "Show the frame rate and performance details during play, or hide them for a clear view."

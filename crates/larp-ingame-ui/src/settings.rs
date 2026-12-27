@@ -132,6 +132,7 @@ pub enum SettingId {
     WindowMode,
     HdrBrightness,
     SharpenMode,
+    XboxTriggers,
     DsTriggers,
     DsHaptics,
     DsPs5Feel,
@@ -292,7 +293,7 @@ pub enum SettingId {
     MotionBlurScale,
 }
 
-pub const SETTING_COUNT: usize = 207;
+pub const SETTING_COUNT: usize = 208;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -345,6 +346,7 @@ impl SettingId {
         SettingId::WindowMode,
         SettingId::HdrBrightness,
         SettingId::SharpenMode,
+        SettingId::XboxTriggers,
         SettingId::DsTriggers,
         SettingId::DsHaptics,
         SettingId::DsPs5Feel,
@@ -1354,6 +1356,17 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["NVIDIA NIS", "FidelityFX CAS"],
         default: value::SHARPEN_CAS,
         blurb: ["Chooses the filter that sharpens the upscaled image.", "Changes apply straight away."],
+    },
+    SettingSpec {
+        id: SettingId::XboxTriggers,
+        label: "Xbox Trigger Vibration",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Now,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 1,
+        blurb: ["Plays trigger effects on an Xbox controller's trigger motors.", "Changes apply immediately."],
     },
     SettingSpec {
         id: SettingId::DsTriggers,
@@ -3552,6 +3565,7 @@ mod tests {
             (SettingId::HdrBrightness, When::Now),
             (SettingId::SharpenMode, When::Now),
             (SettingId::PadFirstPerson, When::Now),
+            (SettingId::XboxTriggers, When::Now),
             (SettingId::DsTriggers, When::Now),
             (SettingId::DsHaptics, When::Now),
             (SettingId::DsPs5Feel, When::Start),

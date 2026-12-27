@@ -34,6 +34,8 @@ The bundled launchers clear unknown inherited `LARP_*` variables and keep allowl
 | `LARP_DS_TRIGGER_RUMBLE` | `wall` | dynamic vibration (`0x26`) | Scalar trigger rumble fallback style: default uses dynamic 28–80 Hz vibration (`0x26`); set `wall` for rigid feedback (`0x21`). |
 | `LARP_DS_LIGHTBAR` | `#RRGGBB`, `off`, `red`, `amber`, `magenta`, `white` | dynamic (title-controlled) | Overrides the DualSense LED lightbar with a fixed color (or `off` to disable the LED); leave unset to follow the title's live PS5 light bar (police lights, character colors). |
 | `LARP_DS_HAPTICS` | `0`/`off`, `1`/`on` | auto | Routes the `PadHaptics` submix to the USB DualSense actuators. The `Pad` mix group feeds the built-in speaker (#132). Set `LARP_DS_SPEAKER=0` to silence the speaker independently. |
+| `LARP_XBOX_TRIGGERS` | `1`/`on`, `game`, `0`/`off`, `test` | `1` (on) | Impulse trigger motors of Xbox One and Xbox Series pads. `on` plays the title's own trigger rumble and turns its PS5 trigger effects into vibration; `game` plays the title's trigger rumble only; `off` leaves the triggers still; `test` ignores the title and puts a brake on LT and a gun trigger on RT, to check a pad. The Controls row **Xbox trigger vibration** (`[controls] xbox_triggers`) sets it; a value given here wins over the row. |
+| `LARP_XBOX_TRIGGER_STRENGTH` | `strong`, `medium`, `weak`, `off`, or `0`-`100` | `100` | Scales the impulse trigger vibration. |
 | `LARP_HAPTICS_GAIN_DB` | float dB | `8.0` | Gain in dB applied to the `PadHaptics` USB actuator stream. |
 | `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs `PadHaptics` mixer frame rates, drops, and peak levels every 5 seconds. |
 | `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs PS5 R2 vehicle throttle notch state transitions. |

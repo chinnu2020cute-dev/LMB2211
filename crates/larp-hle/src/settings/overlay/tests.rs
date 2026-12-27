@@ -195,6 +195,19 @@ fn ds_ps5_feel_round_trips_registry_f10_and_startup_environment() {
 }
 
 #[test]
+fn the_xbox_trigger_row_matches_the_registry_and_applies_now() {
+    use larp_settings_core::registry::{Backend, SettingId as CoreId, When, setting};
+
+    let def = setting(CoreId::XboxTriggers);
+    let id = SettingId::XboxTriggers;
+    let canon = id.canon().unwrap();
+    assert_eq!((def.section, def.key), (canon.section, canon.key));
+    assert_eq!((def.default, canon.tokens[usize::from(id.spec().default)]), ("on", "on"));
+    assert_eq!((def.when, id.spec().when), (When::Live, larp_ingame_ui::settings::When::Now));
+    assert_eq!(def.backend, Backend::Engine("LARP_XBOX_TRIGGERS"));
+}
+
+#[test]
 fn going_back_to_a_default_takes_the_key_out_of_the_menu_file() {
     let path = scratch("default").join("settings.ini");
     let mut s = fresh(path.clone());
