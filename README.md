@@ -21,6 +21,18 @@ Settings unlock once the game files are ready.
 
 The root workspace contains the runtime and shader baker. The desktop launcher is in [launcher](launcher/). The converter, texture baker, HAL and setup tools are in [tools](tools/). Run `git submodule update --init --recursive` before building the texture baker.
 
+### Building the native Windows DLL without the CLI
+
+```powershell
+cargo build --locked --release -p larp --lib --no-default-features --features native-runtime
+```
+
+The `native-runtime` feature includes the runtime shader compiler and the BCPack
+decoder. Some texture reads use the original archive even after a successful
+bake. With only `runtime-shader-compiler` enabled, a BCPack read on that path
+returns `E_NOTIMPL` and the affected mip levels can go missing. Default builds
+already include both features.
+
 ## Integrity and credits
 
 `larp-frontier` is the base repository for `larp-more-better` and was built by [CuddlyBlanket](https://git.gtahub.st/cuddlyblanket/larp-frontier) under GPL-3.0-or-later. Additional v0.8.0 and v0.8.1 credits include **skodar** (NVIDIA Streamline Frame Generation), **Beer** (varied weather & raw reflection RR), **Vodka** (shader optimizations, fixes, KBM preset), **dualsense-ps5-compatibility / DualSense PS5 Parity / SAxense**, **RenoDX (`clshortfuse`)**, and community contributors (`alfredhermesthethird`, `EmanuelErnesto`, `plt-ops`, `Feroz`, `@Phantom`, `moistman7`, `clank`, `reium`, `dabiin`, `pawl`, `zecadinha`).

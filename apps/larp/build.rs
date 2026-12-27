@@ -39,6 +39,12 @@ fn main() {
     println!("cargo:rerun-if-changed=src/replace_build_flags.rs");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         if std::env::var_os("CARGO_FEATURE_RUNTIME_SHADER_COMPILER").is_some() {
+            if std::env::var_os("CARGO_FEATURE_BCPACK").is_none() {
+                println!(
+                    "cargo:warning=larp/bcpack is off. For a standalone DLL with BCPack texture fallback, \
+                     build with --no-default-features --features native-runtime."
+                );
+            }
             println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKVersion,DATA");
             println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKPath,DATA");
         }
