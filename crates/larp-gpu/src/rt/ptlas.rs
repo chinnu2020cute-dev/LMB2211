@@ -405,13 +405,24 @@ pub(super) fn initial_updates_since_rebuild(reason: FullReason, every: u32) -> u
 static SLOTS: Mutex<Option<HashMap<u64, Slot>>> = Mutex::new(None);
 /// Low bit is occupancy. The generation distinguishes envelopes across empty-table transitions.
 static SLOTS_STATE: AtomicU64 = AtomicU64::new(0);
+/// Conservative set of guest destination hashes. Both `put` and `gone` forget a
+/// PTLAS slot for every BLAS, usually missing all four partition addresses.
+/// A set bit only means to check the exact address under SLOTS. Never clear a
+/// bit on individual removal since another live destination may share it.
+static DEST_BITS: AtomicU64 = AtomicU64::new(0);
 /// Guest and GPU VA envelopes only expand while the table is nonempty.
 static GUEST_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
 static GUEST_MAX: AtomicU64 = AtomicU64::new(0);
 static GPU_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
 static GPU_MAX: AtomicU64 = AtomicU64::new(0);
 
-// The SLOTS mutex serializes all writers to the state and envelopes.
+#[inline]
+fn dest_bit(dest: u64) -> u64 {
+    // Take the high six bits of a multiplicative hash since VAs are aligned.
+    1u64 << (dest.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58)
+}
+
+// The SLOTS mutex serializes all writers to the state, filter and envelopes.
 fn expand_envelope(min: &AtomicU64, max: &AtomicU64, start: u64, end: u64) {
     if start < min.load(Ordering::Relaxed) {
         min.store(start, Ordering::Release);
@@ -430,6 +441,7 @@ fn clear_envelopes() {
     // Publish empty before clearing the bounds. A reader that observes a
     // reset bound must see this transition when it rechecks the state.
     advance_slots_state();
+    DEST_BITS.store(0, Ordering::Release);
     GUEST_MIN.store(u64::MAX, Ordering::Release);
     GUEST_MAX.store(0, Ordering::Release);
     GPU_MIN.store(u64::MAX, Ordering::Release);
@@ -453,7 +465,7 @@ pub(super) fn get(dest: u64) -> Option<Slot> {
 }
 
 pub(super) fn note(dest: u64, slot: Option<Slot>) {
-    if slot.is_none() && SLOTS_STATE.load(Ordering::Acquire) & 1 == 0 {
+    if slot.is_none() && DEST_BITS.load(Ordering::Acquire) & dest_bit(dest) == 0 {
         return;
     }
     let mut guard = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -465,6 +477,13 @@ pub(super) fn note(dest: u64, slot: Option<Slot>) {
         }
         let slots = guard.get_or_insert_with(HashMap::new);
         let was_empty = slots.is_empty();
+        // Publish before insertion. A concurrent negative lookup can then
+        // only skip the lock before this destination becomes live.
+        let bits = DEST_BITS.load(Ordering::Relaxed);
+        let bit = dest_bit(dest);
+        if bits & bit == 0 {
+            DEST_BITS.store(bits | bit, Ordering::Release);
+        }
         slots.insert(dest, s);
         if was_empty {
             advance_slots_state();
@@ -1591,6 +1610,35 @@ mod tests {
         assert_eq!(hit_gpu, 1);
         assert!(get(dest_guest).is_none(), "host-GPU-VA overlap must invalidate live PTLAS slot");
         assert_eq!(snapshot_counters().ptlas_shadow_overlaps, c0.ptlas_shadow_overlaps + 2);
+    }
+
+    #[test]
+    fn destination_filter_preserves_colliding_slots_until_last_removal() {
+        let _serial = SLOT_TESTS.lock().unwrap();
+        let dest = 0x8000;
+        let other = (1..=1024)
+            .map(|i| dest + i * 0x1000)
+            .find(|&at| dest_bit(at) == dest_bit(dest))
+            .unwrap();
+        let slot = Slot {
+            num_descs: 1,
+            base_flags: ALLOW_UPDATE,
+            gpu: 0x1000,
+            dest_bytes: 0x100,
+            updates_since_rebuild: 0,
+            record_id: 123,
+        };
+        note(dest, Some(slot));
+        assert_eq!(DEST_BITS.load(Ordering::Acquire), dest_bit(dest));
+        note(other, None);
+        assert_eq!(get(dest), Some(slot));
+        note(other, Some(slot));
+        note(dest, None);
+        assert_eq!(get(dest), None);
+        assert_eq!(get(other), Some(slot));
+        note(other, None);
+        assert_eq!(get(other), None);
+        assert_eq!(DEST_BITS.load(Ordering::Acquire), 0);
     }
 
     #[test]
