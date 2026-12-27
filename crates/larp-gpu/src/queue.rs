@@ -847,6 +847,14 @@ extern "system" fn release(this: This) -> u32 {
     count
 }
 
+/// Sequential run indices (`0..count`) for distinct ahead refresh lists
+/// returned by [`crate::heapahead::before`], which already yields them in pass
+/// order.
+#[inline]
+fn ahead_run_order(count: usize) -> Vec<usize> {
+    (0..count).collect()
+}
+
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
@@ -877,7 +885,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         if !this.is_null() {
             let ahead = crate::heapahead::before(lists);
             if !ahead.is_empty() {
-                let order = vec![0; ahead.len()];
+                let order = ahead_run_order(ahead.len());
                 let mut held = lock(&queue(this).held);
                 if held.can_submit_directly() && crate::host::late() {
                     drop(held);
@@ -1643,6 +1651,14 @@ mod tests {
         assert!(resolve_held_fence_wait(false, true, true));
         assert!(resolve_held_fence_wait(true, true, true));
         assert!(!resolve_held_fence_wait(false, true, false));
+    }
+
+    #[test]
+    fn ahead_run_order_indexes_every_refresh_list_once_in_pass_order() {
+        assert_eq!(ahead_run_order(0), Vec::<usize>::new());
+        assert_eq!(ahead_run_order(1), vec![0]);
+        assert_eq!(ahead_run_order(2), vec![0, 1]);
+        assert_eq!(ahead_run_order(3), vec![0, 1, 2]);
     }
 }
 
